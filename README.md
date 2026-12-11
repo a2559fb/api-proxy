@@ -136,7 +136,7 @@ Console「统计」页显示：
   - Qoder 可用余额 = `userQuota` + `addOnQuota` + 可用共享包的 `remaining`
   - Qoder 月额度 = `userQuota.total`（不含个人资源包/add-on）
   - Qoder 累计额度 = `userQuota.total + addOnQuota.total + 共享包 cap`（共享包耗尽也计入累计）
-  - 不同单位（credits / tokens）不混合求和，单位一致时才显示总额
+  - 不同单位（credits / tokens）不混合求和，单位一致时才显示总额；`credit` / `credits` 等单复数写法视为同一单位
 - 请求日志默认加载最近 10 条；点击“展开”后每页 50 条，可分页加载
 - 日志字段：时间、状态、模型/上游模型、提供商/账号、耗时、Token、积分、HTTP 状态；内存保留最近 1000 条
 
@@ -215,7 +215,7 @@ client → /v1/chat/completions
 
 ## 已知边界
 
-- WorkBuddy 签到固定调用官方 `workbuddy.cn` 接口，仅 OAuth 登录账号可签；`ck_` Key 会显示跳过
+- WorkBuddy 签到按账号区域调用：国内走 `workbuddy.cn`，国际账号走账号自身的 `codebuddy.ai` / `workbuddy.ai` 计费域；国际账号先查询签到活动状态，活动未开启时显示跳过，避免把跨域 401 误报为凭证无效；仅 OAuth 登录账号可签，`ck_` Key 会显示跳过
 - Qoder 签到依赖官方活动接口；无活动时返回“暂无可签到活动”
 - OAuth 的 refresh token 会保存，但自动续期尚未接入，凭证过期后需重新授权
 - 请求日志仅记录元数据（不含提示词/回复正文）；默认 10 条，展开后每页 50 条

@@ -1293,6 +1293,16 @@ fn qnum(value: &Value) -> Option<f64> {
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
 }
 
+/// Treat singular/plural spellings of the same upstream unit (`credit` /
+/// `credits`) as one unit. Genuinely different units still error.
+fn normalize_unit(unit: &str) -> String {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "credit" | "credits" => "credits".into(),
+        "token" | "tokens" => "tokens".into(),
+        other => other.into(),
+    }
+}
+
 fn parse_qoder_balance(value: &Value) -> Result<Option<Balance>, String> {
     let root = value.get("data").unwrap_or(value);
     let mut available = 0.0;
@@ -1317,7 +1327,7 @@ fn parse_qoder_balance(value: &Value) -> Result<Option<Balance>, String> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            units.insert(unit.to_string());
+            units.insert(normalize_unit(unit));
         }
     }
     if let Some(q) = root.get("addOnQuota") {
@@ -1333,7 +1343,7 @@ fn parse_qoder_balance(value: &Value) -> Result<Option<Balance>, String> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            units.insert(unit.to_string());
+            units.insert(normalize_unit(unit));
         }
     }
     for key in [
@@ -1364,7 +1374,7 @@ fn parse_qoder_balance(value: &Value) -> Result<Option<Balance>, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                units.insert(unit.to_string());
+                units.insert(normalize_unit(unit));
             }
         }
     }
@@ -1716,6 +1726,12 @@ mod tests {
         assert_eq!(b.amount, 0.0);
         assert_eq!(b.monthly_quota, Some(3000.0));
         assert_eq!(b.total_quota, Some(14000.0));
+
+        let v = json!({"userQuota":{"remaining":0,"total":300,"unit":"credit"},"addOnQuota":{"remaining":0,"total":200,"unit":"credits"}});
+        let b = parse_qoder_balance(&v).unwrap().unwrap();
+        assert_eq!(b.monthly_quota, Some(300.0));
+        assert_eq!(b.total_quota, Some(500.0));
+        assert_eq!(b.unit, "credits");
 
         let v = json!({"userQuota":{"remaining":0,"total":300,"unit":"credits"},"orgResourcePackage":{"remaining":999,"cap":-1,"available":true}});
         let b = parse_qoder_balance(&v).unwrap().unwrap();
