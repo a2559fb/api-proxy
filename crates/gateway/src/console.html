@@ -371,17 +371,19 @@ function renderAccounts() {
         <td><span class="badge ${esc(a.status)}">${esc(statusText(a.status))}</span>
           ${a.last_error ? `<div class="muted" style="font-size:11px;max-width:240px">${esc(a.last_error)}</div>` : ""}</td>
         <td class="hide-sm">${a.last_checkin ? esc(a.last_checkin.message) : '<span class="muted">-</span>'}</td>
+        <td class="mono">${a.reserve_credits > 0 ? esc(fmtNum(a.reserve_credits)) : '<span class="muted">-</span>'}</td>
         <td>
           <div class="actions">
             <button class="btn secondary small" data-act="test" data-id="${esc(a.id)}">测试</button>
             <button class="btn secondary small" data-act="checkin" data-id="${esc(a.id)}">签到</button>
+            <button class="btn secondary small" data-act="reserve" data-id="${esc(a.id)}">保留积分</button>
             <button class="btn secondary small" data-act="toggle" data-id="${esc(a.id)}" data-enabled="${a.enabled}">${a.enabled ? "停用" : "启用"}</button>
             <button class="btn danger small" data-act="delete" data-id="${esc(a.id)}">删除</button>
           </div>
         </td>
       </tr>`).join("");
     el.innerHTML = `<table>
-      <thead><tr><th>ID</th><th>提供商</th><th>名称</th><th>状态</th><th class="hide-sm">最近签到</th><th></th></tr></thead>
+      <thead><tr><th>ID</th><th>提供商</th><th>名称</th><th>状态</th><th class="hide-sm">最近签到</th><th>保留积分</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table>`;
   }
   renderLoginProviders();
@@ -617,6 +619,16 @@ function bindAccountActions() {
         const r = await api(`/api/admin/accounts/${id}/checkin`, "POST", {});
         const item = (r.results || [])[0];
         toast(item ? item.message : "签到完成");
+      } else if (act === "reserve") {
+        const account = state.accounts.find((a) => a.id === id);
+        const current = account && account.reserve_credits > 0 ? String(account.reserve_credits) : "";
+        const input = prompt("保留积分：账号余额小于等于该值时不再接新请求。留空或 0 表示不限制。", current);
+        if (input === null) return;
+        const text = input.trim();
+        const value = text === "" ? null : Number(text);
+        if (value !== null && (!Number.isFinite(value) || value < 0)) throw new Error("请输入 ≥ 0 的数字");
+        await api(`/api/admin/accounts/${id}`, "PATCH", { reserve_credits: value });
+        toast(value ? `保留积分已设为 ${value}` : "已取消保留积分");
       } else if (act === "toggle") {
         const enabled = btn.dataset.enabled !== "true";
         await api(`/api/admin/accounts/${id}`, "PATCH", { enabled });

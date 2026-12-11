@@ -7,6 +7,7 @@
 - `POST /v1/chat/completions`：支持 `stream=true/false`、tools、图片输入、`reasoning_content` 透传、`stream_options.include_usage`
 - `GET /v1/models`：自动合并所有提供商/账号的上游模型
 - 多账号池：轮询、失败自动切号、凭证失效自动停用、429 冷却、额度耗尽冷却；账号被自动停用后测试成功会自动恢复
+- 账号保留积分：每个账号可设保留积分数，余额小于等于该值的账号不再接受新请求（Console「账号」或 `apip accounts reserve` 设置）
 - 智能选路：积分余额优先、模型时段限额过滤、会话粘性（同一会话优先同一提供商/模型）
 - 浏览器授权登录：生成授权链接、用户打开授权、网关自动轮询并添加账号（WorkBuddy / CodeBuddy、Qoder）
 - 自动签到与周期性福利：可配置每日时间（默认 `08:00`），按提供商开关；WorkBuddy 国内领取每日签到、连登 7/14/28 天兑换、免费抽奖次数、Buddy 旅行到达礼物，国际版领取每日奖励；不领取一次性新手礼包/补偿，也不消耗能量或自动执行任务
@@ -120,6 +121,7 @@ curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer sk-..."
   - 或 body 字段 `session_id` / `conversation_id`
   - 未提供时用模型 + 开场 system/首条 user 消息的哈希作为会话键，追加对话不会改变
 - 首选提供商不可用、被限额或无账号时，自动切换到其他提供商并更新会话粘性
+- 设置了保留积分的账号在余额 ≤ 保留值时被跳过（余额来自每 5 分钟刷新的额度缓存；未知或超过 10 分钟的旧余额不拦截）；全部账号都被保留值拦截时返回 503 并说明原因
 
 ## 统计与请求日志
 
@@ -156,6 +158,7 @@ apip login --provider workbuddy --region global --no-open
 apip accounts list
 apip accounts remove <id>
 apip accounts enable|disable <id>
+apip accounts reserve <id> [credits]   # 设置保留积分；省略 credits 取消
 apip accounts test <id>
 apip models [--refresh]
 apip providers

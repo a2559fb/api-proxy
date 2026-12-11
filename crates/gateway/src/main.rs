@@ -105,6 +105,11 @@ enum AccountsCmd {
     Disable {
         id: String,
     },
+    /// 设置保留积分：余额 ≤ 该值时不接新请求；省略积分数则取消
+    Reserve {
+        id: String,
+        credits: Option<f64>,
+    },
     /// 测试凭证并返回账号信息
     Test {
         id: String,
@@ -548,17 +553,23 @@ async fn accounts(cli: Cli, cmd: AccountsCmd) -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<10} {:<10} {:<16} {:<8} {:<10} 最近签到",
-                "ID", "提供商", "名称", "状态", "凭证"
+                "{:<10} {:<10} {:<16} {:<8} {:<10} {:<10} 最近签到",
+                "ID", "提供商", "名称", "状态", "凭证", "保留积分"
             );
             for a in accounts {
+                let reserve = a["reserve_credits"]
+                    .as_f64()
+                    .filter(|v| *v > 0.0)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into());
                 println!(
-                    "{:<10} {:<10} {:<16} {:<8} {:<10} {}",
+                    "{:<10} {:<10} {:<16} {:<8} {:<10} {:<10} {}",
                     a["id"].as_str().unwrap_or(""),
                     a["provider"].as_str().unwrap_or(""),
                     a["name"].as_str().unwrap_or(""),
                     a["status"].as_str().unwrap_or(""),
                     a["credential_hint"].as_str().unwrap_or(""),
+                    reserve,
                     a["last_checkin"]["message"].as_str().unwrap_or("-"),
                 );
             }
@@ -592,6 +603,19 @@ async fn accounts(cli: Cli, cmd: AccountsCmd) -> Result<()> {
             )
             .await?;
             println!("已停用 {id}");
+        }
+        AccountsCmd::Reserve { id, credits } => {
+            api(
+                &cli,
+                reqwest::Method::PATCH,
+                &format!("/api/admin/accounts/{id}"),
+                Some(json!({"reserve_credits": credits})),
+            )
+            .await?;
+            match credits {
+                Some(value) if value > 0.0 => println!("已将 {id} 的保留积分设为 {value}"),
+                _ => println!("已取消 {id} 的保留积分"),
+            }
         }
         AccountsCmd::Test { id } => {
             let value = api(

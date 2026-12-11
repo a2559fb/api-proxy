@@ -360,8 +360,36 @@ fn candidate_accounts(state: &AppState, provider: &str) -> Vec<Account> {
         .collect()
 }
 
+impl CreditSnapshot {
+    /// Last refreshed balance for one account, or `None` when the snapshot is
+    /// stale or the balance could not be fetched.
+    fn balance_for(&self, account_id: &str) -> Option<f64> {
+        if gateway_core::now_ms() - self.at > CREDIT_FRESH_MS {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|row| row.get("account_id").and_then(Value::as_str) == Some(account_id))
+            .and_then(|row| row.get("credits").and_then(Value::as_f64))
+    }
+}
+
+/// An account with a positive reserve stops serving once its last known
+/// balance is at or below it. Unknown or stale balances never block.
+fn below_reserve(account: &Account, snapshot: Option<&CreditSnapshot>) -> bool {
+    let Some(reserve) = account.reserve_credits.filter(|r| *r > 0.0) else {
+        return false;
+    };
+    snapshot
+        .and_then(|snapshot| snapshot.balance_for(&account.id))
+        .map(|balance| balance <= reserve)
+        .unwrap_or(false)
+}
+
 async fn ordered_candidates(state: &AppState, provider: &str) -> Vec<Account> {
-    let accounts = candidate_accounts(state, provider);
+    let snapshot = state.credits.lock().await.clone();
+    let mut accounts = candidate_accounts(state, provider);
+    accounts.retain(|account| !below_reserve(account, snapshot.as_ref()));
     if accounts.len() <= 1 {
         return accounts;
     }
@@ -679,6 +707,27 @@ async fn order_variants(
         .collect())
 }
 
+/// Names of accounts currently withheld because their balance reached the
+/// configured reserve, for a more useful "no account" error.
+async fn reserve_blocked_names(state: &AppState, provider: &str) -> Vec<String> {
+    let accounts: Vec<Account> = {
+        let store = state.store.read().unwrap();
+        store
+            .data
+            .accounts
+            .iter()
+            .filter(|account| account.provider == provider && account.enabled)
+            .cloned()
+            .collect()
+    };
+    let snapshot = state.credits.lock().await.clone();
+    accounts
+        .into_iter()
+        .filter(|account| below_reserve(account, snapshot.as_ref()))
+        .map(|account| account.name)
+        .collect()
+}
+
 async fn pin_session(state: &AppState, session: &str, provider: &str, upstream_model: &str) {
     state.session_pins.lock().await.insert(
         session.to_string(),
@@ -867,7 +916,15 @@ async fn chat_completions(
         }
         let accounts = ordered_candidates(&state, variant_provider).await;
         if accounts.is_empty() {
-            unavailable.push(format!("{variant_provider}: 无可用账号"));
+            let blocked = reserve_blocked_names(&state, variant_provider).await;
+            if blocked.is_empty() {
+                unavailable.push(format!("{variant_provider}: 无可用账号"));
+            } else {
+                unavailable.push(format!(
+                    "{variant_provider}: 余额已达保留积分（{}）",
+                    blocked.join("、")
+                ));
+            }
             continue;
         }
         match open_stream(&state, provider, accounts, &request, upstream_model).await {
@@ -1169,6 +1226,7 @@ fn account_json(state: &AppState, account: &Account) -> Value {
         "disabled_reason": account.disabled_reason,
         "last_error": account.last_error,
         "last_checkin": account.last_checkin,
+        "reserve_credits": account.reserve_credits,
         "created_at": account.created_at,
         "expires_at": account.expires_at,
         "remote_id": account.remote_id,
@@ -1412,6 +1470,27 @@ async fn admin_patch_account(
             "invalid_request_error",
         );
     }
+    // `Some(None)` clears the reserve, `None` leaves it untouched.
+    let reserve = match body.get("reserve_credits") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
+        Some(value) => {
+            let parsed = value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()));
+            match parsed {
+                Some(n) if n.is_finite() && n >= 0.0 => Some(Some(n)),
+                _ => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "reserve_credits 必须是 ≥ 0 的数字",
+                        "invalid_request_error",
+                    )
+                }
+            }
+        }
+    };
     {
         let mut store = state.store.write().unwrap();
         let Some(account) = store.data.accounts.iter_mut().find(|a| a.id == id) else {
@@ -1430,6 +1509,9 @@ async fn admin_patch_account(
         }
         if let Some(base) = body.get("base_url") {
             account.base_url = base.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        }
+        if let Some(reserve) = reserve {
+            account.reserve_credits = reserve;
         }
         if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
             account.enabled = enabled;
@@ -2257,6 +2339,106 @@ mod routing_tests {
         assert!(limit_from_error(&err).is_none());
         let err = ProviderError::BadRequest("该模型当前不可用或需要订阅".into());
         assert!(limit_from_error(&err).is_none());
+    }
+
+    fn snapshot_with(account_id: &str, credits: f64, at: i64) -> CreditSnapshot {
+        CreditSnapshot {
+            at,
+            total: Some(credits),
+            monthly_quota: None,
+            total_quota: None,
+            unit: Some("credits".into()),
+            units: vec!["credits".into()],
+            accounts: vec![serde_json::json!({
+                "account_id": account_id,
+                "credits": credits,
+                "unit": "credits",
+            })],
+        }
+    }
+
+    #[test]
+    fn reserve_blocks_at_or_below_threshold_only() {
+        let now = gateway_core::now_ms();
+        let mut account = Account::new("qoder", "a", "dt");
+        account.id = "a1".into();
+
+        // No reserve configured: never blocked, even at zero balance.
+        assert!(!below_reserve(
+            &account,
+            Some(&snapshot_with("a1", 0.0, now))
+        ));
+
+        account.reserve_credits = Some(5.0);
+        assert!(!below_reserve(
+            &account,
+            Some(&snapshot_with("a1", 5.01, now))
+        ));
+        assert!(below_reserve(
+            &account,
+            Some(&snapshot_with("a1", 5.0, now))
+        ));
+        assert!(below_reserve(
+            &account,
+            Some(&snapshot_with("a1", 0.0, now))
+        ));
+
+        // Unknown or stale balances never block.
+        assert!(!below_reserve(&account, None));
+        assert!(!below_reserve(
+            &account,
+            Some(&snapshot_with("a1", 1.0, now - CREDIT_FRESH_MS - 1))
+        ));
+        assert!(!below_reserve(
+            &account,
+            Some(&snapshot_with("other", 1.0, now))
+        ));
+
+        // 0 explicitly means "no guard".
+        account.reserve_credits = Some(0.0);
+        assert!(!below_reserve(
+            &account,
+            Some(&snapshot_with("a1", 0.0, now))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reserve_filters_candidates_and_reports_blocked_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-reserve-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = routing_state(&dir);
+
+        let mut low = Account::new("fake", "low", "x");
+        low.reserve_credits = Some(10.0);
+        let low_id = low.id.clone();
+        let mut high = Account::new("fake", "high", "y");
+        high.reserve_credits = Some(10.0);
+        let high_id = high.id.clone();
+        {
+            let mut store = state.store.write().unwrap();
+            store.data.accounts = vec![low, high];
+        }
+        *state.credits.lock().await = Some(CreditSnapshot {
+            at: gateway_core::now_ms(),
+            total: Some(21.0),
+            monthly_quota: None,
+            total_quota: None,
+            unit: Some("credits".into()),
+            units: vec!["credits".into()],
+            accounts: vec![
+                serde_json::json!({"account_id": low_id, "credits": 10.0}),
+                serde_json::json!({"account_id": high_id, "credits": 11.0}),
+            ],
+        });
+
+        let candidates = ordered_candidates(&state, "fake").await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, high_id);
+        assert_eq!(reserve_blocked_names(&state, "fake").await, vec!["low"]);
     }
 
     #[test]

@@ -104,6 +104,10 @@ pub struct Account {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_checkin: Option<CheckinRecord>,
+    /// Stop serving new requests once the last known balance is at or below
+    /// this value. `None` or `0` means no reserve guard.
+    #[serde(default)]
+    pub reserve_credits: Option<f64>,
 }
 
 impl Account {
@@ -124,6 +128,7 @@ impl Account {
             disabled_reason: None,
             last_error: None,
             last_checkin: None,
+            reserve_credits: None,
         }
     }
 
