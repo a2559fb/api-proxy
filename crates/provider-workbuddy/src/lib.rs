@@ -2,8 +2,9 @@
 //!
 //! Upstream is OpenAI-compatible (`POST /v2/chat/completions`), authenticated
 //! with a `ck_` API key or OAuth Bearer token. It only supports streaming, so
-//! the gateway aggregates for `stream=false`. Daily check-in is a separate
-//! `workbuddy.cn` endpoint.
+//! the gateway aggregates for `stream=false`. Both deployments verify the
+//! official client's channel ids; daily check-in and the CN periodic benefits
+//! live under `/v2/billing/meter/*` and `/v2/activity/growth/*`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,10 +19,24 @@ use serde_json::{json, Map, Value};
 const CHAT_PATH: &str = "/v2/chat/completions";
 const MODELS_PATH: &str = "/v2/models";
 const CONFIG_PATH: &str = "/v3/config";
-const CHECKIN_URL: &str = "https://www.workbuddy.cn/billing/meter/daily-checkin";
 const CHECKIN_STATUS_PATH: &str = "/billing/meter/checkin-activity-status";
+const CN_CHECKIN_STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
 const CHECKIN_CLAIM_PATH: &str = "/v2/billing/meter/daily-checkin";
-const UA: &str = "CLI/unknown CodeBuddy/2.136.0";
+const STREAK_PATH: &str = "/v2/activity/growth/streak";
+const REDEEM_SUMMARY_PATH: &str = "/v2/activity/growth/redeem/summary";
+const REDEEM_PATH: &str = "/v2/activity/growth/redeem";
+const TRAVEL_STATUS_PATH: &str = "/v2/activity/growth/buddy/travel/status";
+const TRAVEL_CLAIM_PATH: &str = "/v2/activity/growth/buddy/travel/claim";
+const LOTTERY_CHANCES_PATH: &str = "/v2/activity/growth/lottery/chances";
+const LOTTERY_SUMMARY_PATH: &str = "/v2/activity/growth/lottery/summary";
+const LOTTERY_DRAW_PATH: &str = "/v2/activity/growth/lottery/draw";
+
+// Captured official CLI identity. The CN billing/chat gateway also accepts the
+// WorkBuddy desktop UA; both deployments reject requests that omit the
+// channel-verification ids below with `11128 request illegal`.
+const CLI_VERSION: &str = "2.175.0";
+const CLI_UA: &str = "CLI/2.175.0 CodeBuddy/2.175.0";
+const CN_UA: &str = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0";
 
 #[derive(Clone)]
 struct PendingLogin {
@@ -91,10 +106,14 @@ impl WorkBuddyProvider {
         let mut headers = vec![
             ("Host", host.clone()),
             ("X-Domain", host),
-            ("User-Agent", "CLI/1.0.8 CodeBuddy/1.0.8".to_string()),
+            ("User-Agent", CLI_UA.to_string()),
             ("X-Product", "SaaS".to_string()),
             ("X-No-Authorization", "true".to_string()),
             ("X-No-User-Id", "true".to_string()),
+            ("X-No-Enterprise-Id", "true".to_string()),
+            ("X-No-Department-Info", "true".to_string()),
+            ("X-Requested-With", "XMLHttpRequest".to_string()),
+            ("X-CodeBuddy-Request", "1".to_string()),
             ("Accept", "application/json".to_string()),
         ];
         if extra_b3 {
@@ -105,45 +124,102 @@ impl WorkBuddyProvider {
         headers
     }
 
+    /// Headers that make an authenticated request look like the official
+    /// client. The codebuddy.cn / codebuddy.ai gateways verify these per
+    /// request; without the conversation/request ids they answer
+    /// `400 {"code":11128,"msg":"request illegal"}` — "not sent from an
+    /// official client" — before the model is reached.
+    fn identity_headers(intl: bool) -> Vec<(&'static str, String)> {
+        let request_id = uuid::Uuid::new_v4().simple().to_string();
+        let message_id = uuid::Uuid::new_v4().simple().to_string();
+        let conversation_id = uuid::Uuid::new_v4().to_string();
+        let trace_id = uuid::Uuid::new_v4().simple().to_string();
+        let span_id: String = trace_id.chars().take(16).collect();
+        let (ua, ide_name, ide_type, ide_version) = if intl {
+            (CLI_UA, "CLI", "CLI", CLI_VERSION)
+        } else {
+            (CN_UA, "WorkBuddy", "WorkBuddy", "5.9.3")
+        };
+        let headers = vec![
+            ("X-Request-ID", message_id.clone()),
+            ("X-Conversation-ID", conversation_id),
+            ("X-Conversation-Request-ID", request_id.clone()),
+            ("X-Conversation-Message-ID", message_id),
+            ("X-Root-Request-ID", request_id),
+            ("X-Trace-ID", trace_id.clone()),
+            ("traceparent", format!("00-{trace_id}-{span_id}-01")),
+            ("b3", format!("{trace_id}-{span_id}-1")),
+            ("X-B3-TraceId", trace_id),
+            ("X-B3-SpanId", span_id),
+            ("X-B3-Sampled", "1".to_string()),
+            ("X-Requested-With", "XMLHttpRequest".to_string()),
+            ("X-CodeBuddy-Request", "1".to_string()),
+            ("X-Agent-Intent", "craft".to_string()),
+            ("X-Agent-Purpose", "conversation".to_string()),
+            ("X-Agent-Type", "main".to_string()),
+            ("X-Agent-Runtime", "other".to_string()),
+            (
+                "X-Private-Data",
+                if intl { "false" } else { "true" }.to_string(),
+            ),
+            ("X-IDE-Name", ide_name.to_string()),
+            ("X-IDE-Type", ide_type.to_string()),
+            ("X-IDE-Version", ide_version.to_string()),
+            ("User-Agent", ua.to_string()),
+            ("x-stainless-arch", "x64".to_string()),
+            ("x-stainless-lang", "js".to_string()),
+            ("x-stainless-os", "Linux".to_string()),
+            ("x-stainless-package-version", "6.25.0".to_string()),
+            ("x-stainless-retry-count", "0".to_string()),
+            ("x-stainless-runtime", "node".to_string()),
+            ("x-stainless-runtime-version", "v24.21.0".to_string()),
+            (
+                "Accept-Language",
+                if intl { "en-US" } else { "zh-CN" }.to_string(),
+            ),
+        ];
+        headers
+    }
+
     fn apply_auth(
         req: reqwest::RequestBuilder,
         token: &str,
         account: &AccountView<'_>,
         base: &str,
     ) -> reqwest::RequestBuilder {
+        let intl = Self::is_global(account)
+            || base.contains("codebuddy.ai")
+            || base.contains("workbuddy.ai");
+        // The two intl brand hosts issue non-interchangeable tokens, so follow
+        // the account's own base instead of hard-coding one.
+        let domain = if intl {
+            reqwest::Url::parse(base)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "www.codebuddy.ai".into())
+        } else {
+            // WorkBuddy CN and CodeBuddy CN share the provider but sign tokens
+            // for different hosts; follow the token's issuer instead of always
+            // claiming to be the CodeBuddy site.
+            jwt_issuer_host(token).unwrap_or_else(|| "www.codebuddy.cn".into())
+        };
         let mut req = req
             .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Accept-Encoding", "identity")
-            .header("User-Agent", UA);
+            .header("X-Domain", domain)
+            .header("X-Product", "SaaS");
         // X-API-Key is required by /v3/config but rejected by chat/billing for
         // OAuth JWTs (401 not_found), so it is added only on model requests.
         if token.starts_with("ck_") {
             req = req.header("X-Api-Key", token);
         }
-        if base.contains("codebuddy.ai") || base.contains("workbuddy.ai") {
-            // The two intl brand hosts issue non-interchangeable tokens, so
-            // follow the account's own base instead of hard-coding one.
-            let domain = reqwest::Url::parse(base)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| "www.codebuddy.ai".into());
-            req = req
-                .header("X-Domain", domain)
-                .header("X-Product", "SaaS")
-                .header("X-IDE-Type", "CLI")
-                .header("X-Agent-Intent", "craft");
-            if let Some(uid) = jwt_subject(token) {
-                req = req.header("X-User-Id", uid);
-            }
-        } else if base.contains("copilot.tencent.com") && !token.starts_with("ck_") {
-            req = req.header("X-Domain", "www.codebuddy.cn");
+        for (key, value) in Self::identity_headers(intl) {
+            req = req.header(key, value);
+        }
+        if !token.starts_with("ck_") {
             if let Some(uid) = jwt_subject(token) {
                 req = req.header("X-User-Id", uid);
             }
         }
-        let _ = account;
         req
     }
 
@@ -158,7 +234,85 @@ impl WorkBuddyProvider {
         base.contains("codebuddy.ai") || base.contains("workbuddy.ai")
     }
 
+    /// CN billing lives on `www.workbuddy.cn` in current clients, while the
+    /// chat/models base is still `copilot.tencent.com`; try both. A user base
+    /// override or an intl account has exactly one billing host.
+    fn billing_bases(account: &AccountView<'_>) -> Vec<String> {
+        let base = Self::base(account);
+        if Self::is_global(account) || account.base_url.is_some() {
+            return vec![base];
+        }
+        let primary = "https://www.workbuddy.cn".to_string();
+        if primary == base {
+            vec![base]
+        } else {
+            vec![primary, base]
+        }
+    }
+
     fn checkin_request(
+        client: &reqwest::Client,
+        url: &str,
+        account: &AccountView<'_>,
+        base: &str,
+    ) -> reqwest::RequestBuilder {
+        Self::api_post(client, url, account, base).json(&json!({}))
+    }
+
+    async fn checkin_flow(
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+        base: &str,
+        global: bool,
+    ) -> Result<CheckinOutcome, ProviderError> {
+        // Domestic billing uses the `/v2` status route; the intl deployment
+        // exposes the same probe without the version prefix.
+        let status_path = if global {
+            CHECKIN_STATUS_PATH
+        } else {
+            CN_CHECKIN_STATUS_PATH
+        };
+        let status_resp =
+            Self::checkin_request(client, &format!("{base}{status_path}"), account, base)
+                .send()
+                .await
+                .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+        let status = status_resp.status().as_u16();
+        let text = status_resp.text().await.unwrap_or_default();
+        match parse_checkin_activity(status, &text)? {
+            CheckinActivity::Already(message) => Ok(CheckinOutcome {
+                status: "already".into(),
+                message,
+                reward: None,
+            }),
+            CheckinActivity::Inactive(message) if global => Ok(CheckinOutcome {
+                status: "skipped".into(),
+                message,
+                reward: None,
+            }),
+            // CN `checkin-activity-status` and `daily-checkin` are known to
+            // disagree (status says inactive while the claim returns
+            // "already checked in"), so still try the claim there.
+            CheckinActivity::Inactive(_) | CheckinActivity::Active => {
+                Self::claim_daily(client, account, base).await
+            }
+        }
+    }
+
+    fn api_get(
+        client: &reqwest::Client,
+        url: &str,
+        account: &AccountView<'_>,
+        base: &str,
+    ) -> reqwest::RequestBuilder {
+        Self::apply_auth(client.get(url), account.credential, account, base)
+            .timeout(std::time::Duration::from_secs(20))
+            .header("Accept", "application/json")
+            .header("Origin", base)
+            .header("Referer", format!("{base}/profile/growth-center"))
+    }
+
+    fn api_post(
         client: &reqwest::Client,
         url: &str,
         account: &AccountView<'_>,
@@ -166,15 +320,409 @@ impl WorkBuddyProvider {
     ) -> reqwest::RequestBuilder {
         Self::apply_auth(client.post(url), account.credential, account, base)
             .timeout(std::time::Duration::from_secs(20))
-            // apply_auth defaults to SSE for chat; billing endpoints want JSON.
             .header("Accept", "application/json")
-            .json(&json!({}))
+            .header("Origin", base)
+            .header("Referer", format!("{base}/profile/growth-center"))
+    }
+
+    async fn claim_daily(
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+        base: &str,
+    ) -> Result<CheckinOutcome, ProviderError> {
+        let resp = Self::checkin_request(
+            client,
+            &format!("{base}{CHECKIN_CLAIM_PATH}"),
+            account,
+            base,
+        )
+        .send()
+        .await
+        .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        parse_checkin_response(status, &text)
+    }
+
+    /// Claim only benefits that reset on a known cycle. One-shot gifts and
+    /// compensation are deliberately not touched; task rewards are also left
+    /// alone because their rows do not expose a recurrence flag.
+    async fn claim_cn_periodic(
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+        base: &str,
+    ) -> BenefitClaims {
+        let mut claims = BenefitClaims::default();
+        Self::claim_streak_tiers(client, account, base, &mut claims).await;
+        Self::claim_travel_gift(client, account, base, &mut claims).await;
+        Self::claim_lottery_chances(client, account, base, &mut claims).await;
+        claims
+    }
+
+    async fn claim_streak_tiers(
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+        base: &str,
+        claims: &mut BenefitClaims,
+    ) {
+        let (status, value) = match read_json(Self::api_get(
+            client,
+            &format!("{base}{STREAK_PATH}"),
+            account,
+            base,
+        ))
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                claims.warn("连登状态", e);
+                return;
+            }
+        };
+        if !response_ok(status, &value) {
+            if reportable_status(status) {
+                claims.warn("连登状态", format!("HTTP {status}"));
+            }
+            return;
+        }
+        let data = data_of(&value);
+        let days = numeric(
+            data.pointer("/streak/days")
+                .or_else(|| data.get("streak_days"))
+                .unwrap_or(&Value::Null),
+        )
+        .unwrap_or(0.0);
+        let redemption = data.get("redemption_status");
+        let mut summary: Option<Value> = None;
+        for (tier, need, label) in [
+            ("7d", 7.0, "7天"),
+            ("14d", 14.0, "14天"),
+            ("28d", 28.0, "28天"),
+        ] {
+            let key = format!("tier_{tier}_status");
+            let mut tier_status = redemption
+                .and_then(|r| r.get(&key))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if tier_status.is_empty() {
+                if summary.is_none() {
+                    summary = read_json(Self::api_get(
+                        client,
+                        &format!("{base}{REDEEM_SUMMARY_PATH}"),
+                        account,
+                        base,
+                    ))
+                    .await
+                    .ok()
+                    .filter(|(s, v)| response_ok(*s, v))
+                    .map(|(_, v)| v);
+                }
+                let summary_key = match tier {
+                    "7d" => "starter_status",
+                    "14d" => "advanced_status",
+                    _ => "legendary_status",
+                };
+                tier_status = summary
+                    .as_ref()
+                    .and_then(|v| v.pointer("/data"))
+                    .and_then(|d| d.get(summary_key))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+            }
+            if tier_status == "claimed" || tier_status == "locked" {
+                continue;
+            }
+            if tier_status != "available" && days < need {
+                continue;
+            }
+            let body = json!({
+                "tier": tier,
+                "client_token": format!("redeem-{tier}-{}", uuid::Uuid::new_v4()),
+            });
+            let (status, value) = match read_json(
+                Self::api_post(client, &format!("{base}{REDEEM_PATH}"), account, base).json(&body),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    claims.warn(&format!("连登{label}兑换"), e);
+                    break;
+                }
+            };
+            if response_ok(status, &value) {
+                let data = data_of(&value);
+                let reward = credit_reward(&value);
+                claims.reward += reward.unwrap_or(0.0);
+                claims.claimed += 1;
+                let extra = data
+                    .get("cards_granted")
+                    .and_then(numeric)
+                    .map(|n| format!(" +{}补签卡", fmt_num(n)))
+                    .unwrap_or_default();
+                let note = match reward {
+                    Some(n) if n > 0.0 => {
+                        format!("连登{label}兑换+{}积分{extra}", fmt_num(n))
+                    }
+                    _ => format!("连登{label}兑换{extra}"),
+                };
+                claims.notes.push(note);
+            } else if json_code(&value) == Some(409) || status == 403 {
+                continue;
+            } else {
+                if reportable_status(status) {
+                    claims.warn(&format!("连登{label}兑换"), format!("HTTP {status}"));
+                }
+                break;
+            }
+        }
+    }
+
+    async fn claim_travel_gift(
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+        base: &str,
+        claims: &mut BenefitClaims,
+    ) {
+        let (status, value) = match read_json(Self::api_get(
+            client,
+            &format!("{base}{TRAVEL_STATUS_PATH}"),
+            account,
+            base,
+        ))
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                claims.warn("旅行状态", e);
+                return;
+            }
+        };
+        if !response_ok(status, &value) {
+            if reportable_status(status) {
+                claims.warn("旅行状态", format!("HTTP {status}"));
+            }
+            return;
+        }
+        let data = data_of(&value);
+        let state = data
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if state != "arrived" {
+            return;
+        }
+        let Some(record_id) = data.get("record_id").filter(|v| !v.is_null()) else {
+            return;
+        };
+        if record_id.as_i64() == Some(0) || record_id.as_str() == Some("") {
+            return;
+        }
+        let body = json!({ "record_id": record_id });
+        let (status, value) = match read_json(
+            Self::api_post(client, &format!("{base}{TRAVEL_CLAIM_PATH}"), account, base)
+                .json(&body),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                claims.warn("旅行礼物", e);
+                return;
+            }
+        };
+        if response_ok(status, &value) {
+            let reward = credit_reward(&value).unwrap_or(0.0);
+            claims.reward += reward;
+            claims.claimed += 1;
+            claims.notes.push(if reward > 0.0 {
+                format!("旅行到达礼物+{}积分", fmt_num(reward))
+            } else {
+                "旅行到达礼物已领取".into()
+            });
+        } else if reportable_status(status) {
+            claims.warn("旅行礼物", format!("HTTP {status}"));
+        }
+    }
+
+    async fn claim_lottery_chances(
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+        base: &str,
+        claims: &mut BenefitClaims,
+    ) {
+        let (status, value) = match read_json(Self::api_get(
+            client,
+            &format!("{base}{LOTTERY_CHANCES_PATH}"),
+            account,
+            base,
+        ))
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                claims.warn("抽奖次数", e);
+                return;
+            }
+        };
+        let mut chances = if response_ok(status, &value) {
+            ["balance", "chances", "remaining"]
+                .iter()
+                .find_map(|k| data_of(&value).get(*k).and_then(numeric))
+                .unwrap_or(0.0)
+        } else {
+            if reportable_status(status) {
+                claims.warn("抽奖次数", format!("HTTP {status}"));
+            }
+            0.0
+        };
+        if chances <= 0.0 {
+            if let Ok((status, value)) = read_json(Self::api_get(
+                client,
+                &format!("{base}{LOTTERY_SUMMARY_PATH}"),
+                account,
+                base,
+            ))
+            .await
+            {
+                if response_ok(status, &value) {
+                    chances = ["chances", "balance"]
+                        .iter()
+                        .find_map(|k| data_of(&value).get(*k).and_then(numeric))
+                        .unwrap_or(0.0);
+                }
+            }
+        }
+        let draws = chances.clamp(0.0, 20.0) as usize;
+        if draws == 0 {
+            return;
+        }
+        let mut won = 0usize;
+        for _ in 0..draws {
+            let body = json!({ "client_token": format!("draw-{}", uuid::Uuid::new_v4()) });
+            let (status, value) = match read_json(
+                Self::api_post(client, &format!("{base}{LOTTERY_DRAW_PATH}"), account, base)
+                    .json(&body),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    claims.warn("抽奖", e);
+                    break;
+                }
+            };
+            if response_ok(status, &value) {
+                won += 1;
+                claims.reward += credit_reward(&value).unwrap_or(0.0);
+            } else {
+                if reportable_status(status) {
+                    claims.warn("抽奖", format!("HTTP {status}"));
+                }
+                break;
+            }
+        }
+        if won > 0 {
+            claims.claimed += won;
+            claims.notes.push(format!("抽奖 {won} 次"));
+        }
     }
 }
 
 impl Default for WorkBuddyProvider {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Default)]
+struct BenefitClaims {
+    notes: Vec<String>,
+    warnings: Vec<String>,
+    reward: f64,
+    claimed: usize,
+}
+
+impl BenefitClaims {
+    fn warn(&mut self, label: &str, detail: impl std::fmt::Display) {
+        let detail = detail.to_string();
+        let detail: String = detail.chars().take(80).collect();
+        self.warnings.push(format!("{label}未领取（{detail}）"));
+    }
+}
+
+fn combine_checkin(daily: CheckinOutcome, benefits: BenefitClaims) -> CheckinOutcome {
+    let mut parts = Vec::new();
+    if !daily.message.trim().is_empty() {
+        parts.push(daily.message);
+    }
+    parts.extend(benefits.notes);
+    if !benefits.warnings.is_empty() {
+        parts.push(format!("福利提示: {}", benefits.warnings.join("；")));
+    }
+    let reward = daily.reward.unwrap_or(0.0) + benefits.reward;
+    CheckinOutcome {
+        status: if benefits.claimed > 0 {
+            "success".into()
+        } else {
+            daily.status
+        },
+        message: parts.join("；"),
+        reward: if reward > 0.0 { Some(reward) } else { None },
+    }
+}
+
+fn json_code(value: &Value) -> Option<i64> {
+    value.get("code").and_then(|c| {
+        c.as_i64()
+            .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+fn data_of(value: &Value) -> &Value {
+    value.get("data").unwrap_or(value)
+}
+
+fn response_ok(status: u16, value: &Value) -> bool {
+    (200..300).contains(&status) && json_code(value).map(|c| c == 0).unwrap_or(true)
+}
+
+fn reportable_status(status: u16) -> bool {
+    status == 401 || status == 403 || status >= 500
+}
+
+/// First credit-like reward in a claim/draw receipt. Energy is intentionally
+/// not added: it is a different unit from the credits shown in statistics.
+fn credit_reward(value: &Value) -> Option<f64> {
+    let data = data_of(value);
+    [
+        "credit",
+        "credits",
+        "reward_credit",
+        "credit_granted",
+        "prize_credit",
+        "amount",
+    ]
+    .iter()
+    .find_map(|key| data.get(*key).and_then(numeric))
+}
+
+async fn read_json(req: reqwest::RequestBuilder) -> Result<(u16, Value), String> {
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+fn fmt_num(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
     }
 }
 
@@ -523,7 +1071,8 @@ impl Provider for WorkBuddyProvider {
             account.credential,
             account,
             &base,
-        );
+        )
+        .header("Accept", "text/event-stream");
         let resp = req
             .send()
             .await
@@ -627,67 +1176,27 @@ impl Provider for WorkBuddyProvider {
                 reward: None,
             });
         }
-        if !Self::is_global(account) {
-            let resp = client
-                .post(CHECKIN_URL)
-                .timeout(std::time::Duration::from_secs(20))
-                .bearer_auth(account.credential)
-                .header("Content-Type", "application/json")
-                .body("{}")
-                .send()
-                .await
-                .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            return parse_checkin_response(status, &text);
-        }
-
-        // Global accounts use a different billing host (codebuddy.ai /
-        // workbuddy.ai), and their check-in activity is often closed. Probe
-        // first so a closed activity is a clean "skipped", not a write that
-        // returns 401/10001 and looks like an invalid credential.
-        let base = Self::base(account);
-        let status_resp = Self::checkin_request(
-            client,
-            &format!("{base}{CHECKIN_STATUS_PATH}"),
-            account,
-            &base,
-        )
-        .send()
-        .await
-        .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
-        let status = status_resp.status().as_u16();
-        let text = status_resp.text().await.unwrap_or_default();
-        match parse_checkin_activity(status, &text)? {
-            CheckinActivity::Already(message) => {
-                return Ok(CheckinOutcome {
-                    status: "already".into(),
-                    message,
-                    reward: None,
-                })
+        let global = Self::is_global(account);
+        let mut first_error = None;
+        for base in Self::billing_bases(account) {
+            match Self::checkin_flow(client, account, &base, global).await {
+                Ok(daily) => {
+                    let benefits = if global {
+                        BenefitClaims::default()
+                    } else {
+                        Self::claim_cn_periodic(client, account, &base).await
+                    };
+                    return Ok(combine_checkin(daily, benefits));
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
-            CheckinActivity::Inactive(message) => {
-                return Ok(CheckinOutcome {
-                    status: "skipped".into(),
-                    message,
-                    reward: None,
-                })
-            }
-            CheckinActivity::Active => {}
         }
-
-        let claim_resp = Self::checkin_request(
-            client,
-            &format!("{base}{CHECKIN_CLAIM_PATH}"),
-            account,
-            &base,
-        )
-        .send()
-        .await
-        .map_err(|e| ProviderError::Unavailable(e.to_string()))?;
-        let status = claim_resp.status().as_u16();
-        let text = claim_resp.text().await.unwrap_or_default();
-        parse_checkin_response(status, &text)
+        Err(first_error
+            .unwrap_or_else(|| ProviderError::Unavailable("没有可用的签到计费域".into())))
     }
 
     async fn balance(
@@ -910,19 +1419,27 @@ fn parse_checkin_activity(status: u16, text: &str) -> Result<CheckinActivity, Pr
         .or_else(|| data.get("message").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
+    let lowered = text.to_ascii_lowercase();
     let inactive_text = text.contains("未开启")
         || text.contains("未开始")
         || text.contains("已结束")
         || text.contains("已过期")
-        || text.to_ascii_lowercase().contains("not started")
-        || text.to_ascii_lowercase().contains("not active")
-        || text.to_ascii_lowercase().contains("inactive")
-        || text.to_ascii_lowercase().contains("expired");
+        || lowered.contains("not started")
+        || lowered.contains("not active")
+        || lowered.contains("inactive")
+        || lowered.contains("expired");
+    let inactive_code = matches!(code, Some(1002) | Some(1003));
+    let enterprise = (text.contains("企业") || lowered.contains("enterprise"))
+        && (text.contains("不支持")
+            || lowered.contains("not support")
+            || lowered.contains("only available"));
     let inactive_message = || {
-        if msg.is_empty() {
-            "签到活动未开启或已过期".to_string()
-        } else {
+        if !msg.is_empty() {
             msg.clone()
+        } else if enterprise {
+            "企业版账号不支持个人签到福利".to_string()
+        } else {
+            "签到活动未开启或已过期".to_string()
         }
     };
 
@@ -930,14 +1447,14 @@ fn parse_checkin_activity(status: u16, text: &str) -> Result<CheckinActivity, Pr
         return Err(classify(status, text));
     }
     if status >= 400 {
-        return if inactive_text {
+        return if inactive_text || inactive_code || enterprise {
             Ok(CheckinActivity::Inactive(inactive_message()))
         } else {
             Err(classify(status, text))
         };
     }
     if code != Some(0) {
-        return if inactive_text {
+        return if inactive_text || inactive_code || enterprise {
             Ok(CheckinActivity::Inactive(inactive_message()))
         } else {
             Err(ProviderError::BadRequest(format!(
@@ -984,7 +1501,11 @@ fn parse_checkin_response(status: u16, text: &str) -> Result<CheckinOutcome, Pro
     let credit = data
         .get("credit")
         .or_else(|| data.get("credits"))
-        .and_then(Value::as_f64);
+        .and_then(numeric);
+    let delayed = data
+        .get("credit_delayed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let streak = data.get("streak_days").and_then(Value::as_i64);
     let msg = ["message", "msg", "errorMessage"]
         .iter()
@@ -999,7 +1520,7 @@ fn parse_checkin_response(status: u16, text: &str) -> Result<CheckinOutcome, Pro
         || text.contains("重复签到")
         || text.contains("今日已")
         || text.contains("已完成签到")
-        || text.contains("已领取");
+        || (text.contains("已领取") && (text.contains("签到") || text.contains("今日")));
     let already_flag = [
         "signed",
         "checked_in",
@@ -1025,18 +1546,48 @@ fn parse_checkin_response(status: u16, text: &str) -> Result<CheckinOutcome, Pro
         }
         return Err(classify(status, text));
     }
-    if status >= 400 && !already_text && !already_flag {
+    let enterprise = (text.contains("企业") || lowered.contains("enterprise"))
+        && (text.contains("不支持")
+            || lowered.contains("not support")
+            || lowered.contains("only available"));
+    if enterprise {
+        return Ok(CheckinOutcome {
+            status: "skipped".into(),
+            message: if msg.is_empty() {
+                "企业版账号不支持个人签到福利".into()
+            } else {
+                msg
+            },
+            reward: None,
+        });
+    }
+    let inactive_code = matches!(code, Some(1002) | Some(1003));
+    if status >= 400 && !already_text && !already_flag && !inactive_code {
         return Err(classify(status, text));
     }
     match code {
         Some(0) => Ok(CheckinOutcome {
             status: "success".into(),
-            message: match (credit, streak) {
-                (Some(c), Some(s)) => format!("签到成功 +{c} 积分，连续 {s} 天"),
-                (Some(c), None) => format!("签到成功 +{c} 积分"),
-                _ => "签到成功".into(),
+            message: if delayed {
+                "签到成功，积分待入账".into()
+            } else {
+                match (credit, streak) {
+                    (Some(c), Some(s)) => format!("签到成功 +{} 积分，连续 {s} 天", fmt_num(c)),
+                    (Some(c), None) => format!("签到成功 +{} 积分", fmt_num(c)),
+                    _ => "签到成功".into(),
+                }
             },
             reward: credit,
+        }),
+        // 1002/1003: activity not started / ended. 10001: already claimed.
+        Some(1002) | Some(1003) => Ok(CheckinOutcome {
+            status: "skipped".into(),
+            message: if msg.is_empty() {
+                "签到活动未开启或已结束".into()
+            } else {
+                msg
+            },
+            reward: None,
         }),
         Some(10001) => Ok(CheckinOutcome {
             status: "already".into(),
@@ -1458,6 +2009,16 @@ fn urlencode(value: &str) -> String {
         .collect()
 }
 
+/// Host from the JWT issuer, used as the CN `X-Domain`.
+fn jwt_issuer_host(token: &str) -> Option<String> {
+    let claims = jwt_claims(token)?;
+    let issuer = claims.get("iss")?.as_str()?;
+    reqwest::Url::parse(issuer)
+        .ok()?
+        .host_str()
+        .map(str::to_string)
+}
+
 fn jwt_claims(token: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
     let padded = match payload.len() % 4 {
@@ -1561,6 +2122,330 @@ mod tests {
         assert_eq!(out.status, "success");
         assert_eq!(out.reward, Some(100.0));
         assert!(parse_checkin_response(400, r#"{"code":123,"msg":"bad request"}"#).is_err());
+
+        let out = parse_checkin_response(400, r#"{"code":1002,"msg":"活动未开始"}"#).unwrap();
+        assert_eq!(out.status, "skipped");
+        let out = parse_checkin_response(400, r#"{"code":1003,"msg":"活动已结束"}"#).unwrap();
+        assert_eq!(out.status, "skipped");
+        let out =
+            parse_checkin_response(400, r#"{"code":10001,"msg":"企业账号不支持该操作"}"#).unwrap();
+        assert_eq!(out.status, "skipped");
+        let out =
+            parse_checkin_response(200, r#"{"code":0,"data":{"credit_delayed":true}}"#).unwrap();
+        assert_eq!(out.status, "success");
+        assert!(out.message.contains("待入账"));
+    }
+
+    #[test]
+    fn benefit_failures_are_reported_without_failing_checkin() {
+        let daily = CheckinOutcome {
+            status: "success".into(),
+            message: "签到成功 +100 积分".into(),
+            reward: Some(100.0),
+        };
+        let mut benefits = BenefitClaims::default();
+        benefits.warn("抽奖", "HTTP 500");
+        let out = combine_checkin(daily, benefits);
+        assert_eq!(out.status, "success");
+        assert_eq!(out.reward, Some(100.0));
+        assert!(out.message.contains("福利提示"));
+        assert!(out.message.contains("抽奖未领取"));
+    }
+
+    #[test]
+    fn cn_domain_follows_token_issuer() {
+        use base64::Engine;
+        let claims = json!({"iss": "https://www.workbuddy.cn/auth/realms/copilot"}).to_string();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        assert_eq!(
+            jwt_issuer_host(&format!("h.{payload}.s")).as_deref(),
+            Some("www.workbuddy.cn")
+        );
+    }
+
+    #[test]
+    fn official_channel_headers_are_sent() {
+        let intl = WorkBuddyProvider::identity_headers(true);
+        let get = |key: &str| {
+            intl.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(get("X-CodeBuddy-Request"), "1");
+        assert_eq!(get("X-Requested-With"), "XMLHttpRequest");
+        assert_eq!(get("X-IDE-Type"), "CLI");
+        assert_eq!(get("X-Agent-Purpose"), "conversation");
+        assert!(get("User-Agent").starts_with("CLI/"));
+        assert!(!get("X-Request-ID").is_empty());
+        assert!(!get("X-Conversation-ID").is_empty());
+        assert_eq!(get("X-Request-ID"), get("X-Conversation-Message-ID"));
+        assert_eq!(get("X-Root-Request-ID"), get("X-Conversation-Request-ID"));
+        assert_ne!(get("X-Request-ID"), get("X-Conversation-Request-ID"));
+        assert_ne!(get("X-Conversation-ID"), get("X-Conversation-Message-ID"));
+
+        let cn = WorkBuddyProvider::identity_headers(false);
+        assert!(cn
+            .iter()
+            .any(|(k, v)| *k == "User-Agent" && v.starts_with("WorkBuddy/")));
+    }
+
+    #[tokio::test]
+    async fn cn_checkin_claims_periodic_benefits() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..20 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let split = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body_bytes = buf[split..].to_vec();
+                while body_bytes.len() < content_length {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body_bytes.extend_from_slice(&chunk[..n]);
+                }
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let request_body = String::from_utf8_lossy(&body_bytes).to_string();
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), head, request_body));
+                let body = match path.as_str() {
+                    p if p.ends_with("/v2/billing/meter/checkin-activity-status") => {
+                        r#"{"code":0,"data":{"active":true,"today_checked_in":false}}"#
+                    }
+                    p if p.ends_with("/v2/billing/meter/daily-checkin") => {
+                        r#"{"code":0,"data":{"credit":100,"streak_days":8}}"#
+                    }
+                    p if p.ends_with("/v2/activity/growth/streak") => {
+                        r#"{"code":0,"data":{"streak":{"days":8},"redemption_status":{"tier_7d_status":"available","tier_14d_status":"locked","tier_28d_status":"claimed"}}}"#
+                    }
+                    p if p.ends_with("/v2/activity/growth/redeem") => {
+                        r#"{"code":0,"data":{"credit_granted":50,"cards_granted":1}}"#
+                    }
+                    p if p.ends_with("/v2/activity/growth/buddy/travel/status") => {
+                        r#"{"code":0,"data":{"state":"arrived","record_id":7}}"#
+                    }
+                    p if p.ends_with("/v2/activity/growth/buddy/travel/claim") => {
+                        r#"{"code":0,"data":{"reward_credit":30}}"#
+                    }
+                    p if p.ends_with("/v2/activity/growth/lottery/chances") => {
+                        r#"{"code":0,"data":{"balance":2}}"#
+                    }
+                    p if p.ends_with("/v2/activity/growth/lottery/draw") => {
+                        r#"{"code":0,"data":{"prize_name":"积分"}}"#
+                    }
+                    _ => r#"{"code":404,"msg":"not found"}"#,
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let account = AccountView {
+            id: "a",
+            name: "cn",
+            credential: "eyJhbGciOiJub25lIn0.e30.",
+            region: Some("cn"),
+            base_url: Some(&base),
+            refresh_token: None,
+            expires_at: None,
+        };
+        let provider = WorkBuddyProvider::new();
+        let outcome = provider
+            .checkin(&reqwest::Client::new(), &account)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(outcome.status, "success");
+        assert_eq!(outcome.reward, Some(180.0));
+        assert!(outcome.message.contains("连登7天兑换+50积分"));
+        assert!(outcome.message.contains("旅行到达礼物+30积分"));
+        assert!(outcome.message.contains("抽奖 2 次"));
+
+        let seen = seen.lock().unwrap();
+        let paths: Vec<&str> = seen.iter().map(|(path, _, _)| path.as_str()).collect();
+        assert_eq!(paths[0], "/v2/billing/meter/checkin-activity-status");
+        assert_eq!(paths[1], "/v2/billing/meter/daily-checkin");
+        assert!(paths.contains(&"/v2/activity/growth/streak"));
+        assert!(paths.contains(&"/v2/activity/growth/buddy/travel/claim"));
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| **p == "/v2/activity/growth/lottery/draw")
+                .count(),
+            2
+        );
+        let headers = &seen[0].1;
+        assert!(headers.contains("x-codebuddy-request: 1"));
+        assert!(headers.contains("x-conversation-id:"));
+        assert!(headers.contains("x-conversation-request-id:"));
+        assert!(headers.contains("x-domain: www.codebuddy.cn"));
+        assert!(headers.contains("user-agent: workbuddy/"));
+
+        let body_for = |path: &str| {
+            seen.iter()
+                .find(|(p, _, _)| p == path)
+                .map(|(_, _, body)| serde_json::from_str::<Value>(body).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null)
+        };
+        let redeem = body_for("/v2/activity/growth/redeem");
+        assert_eq!(redeem["tier"], "7d");
+        assert!(redeem["client_token"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("redeem-7d-"));
+        let travel = body_for("/v2/activity/growth/buddy/travel/claim");
+        assert_eq!(travel["record_id"], 7);
+        let draw_tokens: Vec<String> = seen
+            .iter()
+            .filter(|(p, _, _)| p == "/v2/activity/growth/lottery/draw")
+            .filter_map(|(_, _, body)| {
+                serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v["client_token"].as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(draw_tokens.len(), 2);
+        assert!(draw_tokens.iter().all(|t| t.starts_with("draw-")));
+    }
+
+    #[tokio::test]
+    async fn intl_chat_sends_official_channel_headers() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *server_seen.lock().unwrap() = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let account = AccountView {
+            id: "a",
+            name: "intl",
+            credential: "eyJhbGciOiJub25lIn0.e30.",
+            region: Some("global"),
+            base_url: Some(&base),
+            refresh_token: None,
+            expires_at: None,
+        };
+        let provider = WorkBuddyProvider::new();
+        let request = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let mut stream = provider
+            .chat(
+                &reqwest::Client::new(),
+                &account,
+                &request,
+                "deepseek-v4.1-flash",
+            )
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.content.as_deref(), Some("ok"));
+        server.await.unwrap();
+
+        let headers = seen.lock().unwrap();
+        assert!(headers.starts_with("post /v2/chat/completions"));
+        let count = |name: &str| {
+            headers
+                .lines()
+                .filter(|line| line.starts_with(&format!("{name}: ")))
+                .count()
+        };
+        for name in [
+            "x-codebuddy-request",
+            "x-request-id",
+            "x-conversation-id",
+            "x-conversation-request-id",
+            "x-conversation-message-id",
+            "x-root-request-id",
+            "user-agent",
+            "x-agent-purpose",
+            "x-ide-type",
+        ] {
+            assert_eq!(count(name), 1, "{name} must appear exactly once");
+        }
+        assert!(headers.contains("x-codebuddy-request: 1"));
+        assert!(headers.contains("x-agent-purpose: conversation"));
+        assert!(headers.contains("x-ide-type: cli"));
+        assert!(headers.contains("user-agent: cli/2.175.0 codebuddy/2.175.0"));
+        assert!(!headers.contains("cli/unknown"));
     }
 
     #[test]
@@ -1604,6 +2489,20 @@ mod tests {
             CheckinActivity::Inactive(message) => assert!(message.contains("未开启")),
             _ => panic!("closed activity must be skipped"),
         }
+
+        let ended = parse_checkin_activity(400, r#"{"code":1003,"msg":"活动已结束"}"#).unwrap();
+        assert!(matches!(ended, CheckinActivity::Inactive(_)));
+        let not_started =
+            parse_checkin_activity(400, r#"{"code":1002,"msg":"活动未开始"}"#).unwrap();
+        assert!(matches!(not_started, CheckinActivity::Inactive(_)));
+        let enterprise =
+            parse_checkin_activity(403, r#"{"code":10001,"msg":"企业账号不支持该操作"}"#);
+        // 403 remains an auth-class error; enterprise phrasing on a 200 body is
+        // the skip case.
+        assert!(enterprise.is_err());
+        let enterprise =
+            parse_checkin_activity(200, r#"{"code":10001,"msg":"企业账号不支持该操作"}"#).unwrap();
+        assert!(matches!(enterprise, CheckinActivity::Inactive(_)));
     }
 
     #[tokio::test]

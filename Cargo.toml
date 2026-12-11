@@ -23,7 +23,7 @@ futures = "0.3"
 gateway-core = { path = "crates/core" }
 md5 = "0.7"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
 rsa = { version = "0.9", features = ["pem"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
