@@ -8,6 +8,7 @@
 pub mod openai;
 pub mod provider;
 pub mod registry;
+pub mod responses;
 pub mod store;
 
 pub use provider::{

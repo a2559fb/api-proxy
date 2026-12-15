@@ -1,10 +1,11 @@
 # APIProxy
 
-把国产 AI 平台（WorkBuddy / CodeBuddy、Qoder）封装成本地 **OpenAI Chat Completions** 兼容接口的 Rust 网关。单二进制，自带网页 Console 和 CLI；面向个人本机使用。
+把国产 AI 平台（WorkBuddy / CodeBuddy、Qoder）封装成本地 **OpenAI Chat Completions / Responses** 兼容接口的 Rust 网关。单二进制，自带网页 Console 和 CLI；面向个人本机使用。
 
 ## 功能
 
 - `POST /v1/chat/completions`：支持 `stream=true/false`、tools、图片输入、`reasoning_content` 透传、`stream_options.include_usage`
+- `POST /v1/responses`：兼容 OpenAI Responses 协议（Codex CLI / Responses SDK），支持 `input` / `instructions`、function / custom tools、`reasoning`、`max_output_tokens`、非流式响应与 Responses SSE 事件流
 - `GET /v1/models`：自动合并所有提供商/账号的上游模型
 - 多账号池：轮询、失败自动切号、凭证失效自动停用、429 冷却、额度耗尽冷却；账号被自动停用后测试成功会自动恢复
 - 账号保留积分：每个账号可设保留积分数，余额小于等于该值的账号不再接受新请求（Console「账号」或 `apip accounts reserve` 设置）
@@ -90,6 +91,32 @@ print(client.chat.completions.create(
     messages=[{"role": "user", "content": "你好"}],
 ).choices[0].message.content)
 ```
+
+Responses 协议（Codex CLI / OpenAI Responses SDK）：
+
+```bash
+curl http://127.0.0.1:8787/v1/responses \
+  -H "Authorization: Bearer sk-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "DeepSeek-V4.1-Flash",
+    "input": [{"role": "user", "content": [{"type": "input_text", "text": "你好"}]}],
+    "stream": true
+  }'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="sk-...")
+resp = client.responses.create(
+    model="DeepSeek-V4.1-Flash",
+    input="你好",
+)
+print(resp.output_text)
+```
+
+Responses 接口会把 `input`、`instructions`、function / custom tools 等转换为内部 Chat Completions 请求，复用同一个账号池、模型路由与会话粘性；不支持 `previous_response_id`（网关不保存响应历史，请在 `input` 中提供完整上下文）。
 
 模型列表：
 
@@ -177,7 +204,8 @@ crates/
     provider.rs         Provider trait、ChatDelta、错误分类
     registry.rs         官方模型 ID 归一化、跨提供商合并/重名路由
     store.rs            data.json（设置、账号、签到记录、冷却状态）
-    openai.rs           OpenAI 响应/SSE 辅助
+    openai.rs           OpenAI Chat Completions 响应/SSE 辅助
+    responses.rs        OpenAI Responses 请求/响应/SSE 转换
   provider-workbuddy/   WorkBuddy / CodeBuddy
   provider-qoder/       Qoder（COSY 签名、RSA/AES 会话、自定义 base64）
   gateway/              apip 单二进制

@@ -14,6 +14,7 @@ use futures::future::join_all;
 use futures::StreamExt;
 use gateway_core::openai;
 use gateway_core::provider::{account_view, AccountView};
+use gateway_core::responses as responses_api;
 use gateway_core::{
     Account, ChatDelta, CheckinRecord, LoginPoll, ModelRegistry, Provider, ProviderError,
     RemoteModel, Store,
@@ -84,6 +85,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/models/{id}", get(get_model))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses_handler))
         .route("/api/admin/overview", get(admin_overview))
         .route("/api/admin/stats", get(admin_stats))
         .route("/api/admin/logs", get(admin_logs))
@@ -599,7 +601,7 @@ fn session_key(headers: &HeaderMap, request: &Value, model: &str) -> String {
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .or_else(|| {
-            ["session_id", "conversation_id"]
+            ["session_id", "conversation_id", "prompt_cache_key"]
                 .iter()
                 .find_map(|key| request.get(*key).and_then(Value::as_str))
                 .map(str::to_string)
@@ -808,6 +810,61 @@ async fn chat_completions(
             "authentication_error",
         );
     }
+    run_chat_inner(state, headers, request, None, started).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn responses_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let started = std::time::Instant::now();
+    let wants_stream = openai::wants_stream(&body);
+    if !authorized(&headers, &state) {
+        finish_chat_log(
+            &state,
+            base_log("-", wants_stream),
+            started,
+            "error",
+            401,
+            None,
+            Some("无效的 API Key".into()),
+        );
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "无效的 API Key",
+            "authentication_error",
+        );
+    }
+    let chat_request = match responses_api::request_to_chat(&body) {
+        Ok(request) => request,
+        Err(message) => {
+            let model = body.get("model").and_then(Value::as_str).unwrap_or("-");
+            finish_chat_log(
+                &state,
+                base_log(model, wants_stream),
+                started,
+                "error",
+                400,
+                None,
+                Some(message.clone()),
+            );
+            return json_error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+        }
+    };
+    run_chat_inner(state, headers, chat_request, Some(body), started).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    request: Value,
+    responses_request: Option<Value>,
+    started: std::time::Instant,
+) -> Response {
+    let wants_stream = openai::wants_stream(&request);
     let Some(model_id) = request.get("model").and_then(Value::as_str) else {
         finish_chat_log(
             &state,
@@ -969,7 +1026,11 @@ async fn chat_completions(
     )
     .await;
 
-    let id = openai::new_completion_id();
+    let id = if responses_request.is_some() {
+        responses_api::new_response_id()
+    } else {
+        openai::new_completion_id()
+    };
     let created = chrono::Utc::now().timestamp();
     let model_name = model_id.to_string();
     let include_usage = openai::stream_include_usage(&request);
@@ -979,6 +1040,18 @@ async fn chat_completions(
     log.upstream_model = Some(stream_result.upstream_model.clone());
 
     if wants_stream {
+        if let Some(responses_request) = responses_request {
+            return responses_sse_response(
+                stream_result.stream,
+                id,
+                created,
+                responses_request,
+                state.stats.clone(),
+                state.model_limits.clone(),
+                log,
+                started,
+            );
+        }
         return sse_response(
             stream_result.stream,
             id,
@@ -1052,6 +1125,28 @@ async fn chat_completions(
     } else {
         Some(tool_calls.as_slice())
     };
+    if let Some(responses_request) = responses_request.as_ref() {
+        let (status, incomplete) = match finish.as_str() {
+            "length" => ("incomplete", Some(json!({"reason": "max_output_tokens"}))),
+            "content_filter" => ("incomplete", Some(json!({"reason": "content_filter"}))),
+            _ => ("completed", None),
+        };
+        let output =
+            responses_api::output_items_from_chat(responses_request, &content, &reasoning, calls);
+        let raw_usage = usage.clone().unwrap_or_else(openai::zero_usage);
+        finish_chat_log(&state, log, started, "success", 200, usage.as_ref(), None);
+        return Json(responses_api::response_object(
+            &id,
+            created,
+            responses_request,
+            status,
+            output,
+            Some(&raw_usage),
+            incomplete.as_ref(),
+            None,
+        ))
+        .into_response();
+    }
     finish_chat_log(&state, log, started, "success", 200, usage.as_ref(), None);
     Json(openai::completion_response(
         &id,
@@ -1187,6 +1282,569 @@ fn sse_response(
         log.error = stream_error;
         stats.record(log);
         yield Ok(Bytes::from("data: [DONE]\n\n"));
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(axum::body::Body::from_stream(body_stream))
+        .unwrap()
+}
+
+enum ResponsesStreamKind {
+    Reasoning {
+        text: String,
+    },
+    Message {
+        text: String,
+    },
+    Function {
+        call_id: String,
+        name: String,
+        arguments: String,
+        custom: bool,
+    },
+}
+
+struct ResponsesStreamItem {
+    output_index: usize,
+    item_id: String,
+    kind: ResponsesStreamKind,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn responses_sse_response(
+    stream: gateway_core::ChatStream,
+    id: String,
+    created: i64,
+    request: Value,
+    stats: Arc<StatsStore>,
+    limits: ModelLimits,
+    mut log: RequestLog,
+    started: std::time::Instant,
+) -> Response {
+    let limit_provider = log.provider.clone().unwrap_or_default();
+    let limit_upstream = log.upstream_model.clone().unwrap_or_default();
+    let body_stream = async_stream::stream! {
+        macro_rules! emit_event {
+            ($seq:ident, $event:expr, $data:expr) => {{
+                let payload = responses_api::sse_event($event, $seq, $data);
+                $seq += 1;
+                yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(payload));
+            }};
+        }
+
+        let custom_tools = responses_api::custom_tool_names(&request);
+        let mut seq: u64 = 0;
+        let initial = responses_api::response_object(
+            &id,
+            created,
+            &request,
+            "in_progress",
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        emit_event!(seq, "response.created", json!({"response": initial.clone()}));
+        emit_event!(seq, "response.in_progress", json!({"response": initial}));
+
+        let mut items: Vec<ResponsesStreamItem> = Vec::new();
+        let mut reasoning_idx: Option<usize> = None;
+        let mut message_idx: Option<usize> = None;
+        let mut tool_slots: Vec<Option<usize>> = Vec::new();
+        let mut finish_reason: Option<String> = None;
+        let mut usage: Option<Value> = None;
+        let mut stream_error: Option<String> = None;
+        let mut failed = false;
+
+        let mut stream = stream;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(delta) => {
+                    if delta.usage.is_some() {
+                        usage = delta.usage;
+                    }
+                    if let Some(reason) = delta.finish_reason.filter(|r| !r.is_empty()) {
+                        finish_reason = Some(reason);
+                    }
+                    if let Some(reasoning) = delta.reasoning_content.filter(|r| !r.is_empty()) {
+                        let idx = match reasoning_idx {
+                            Some(idx) => idx,
+                            None => {
+                                let output_index = items.len();
+                                let item_id = responses_api::new_item_id("rs");
+                                emit_event!(
+                                    seq,
+                                    "response.output_item.added",
+                                    json!({
+                                        "output_index": output_index,
+                                        "item": {
+                                            "id": item_id,
+                                            "type": "reasoning",
+                                            "summary": [],
+                                        }
+                                    })
+                                );
+                                emit_event!(
+                                    seq,
+                                    "response.reasoning_summary_part.added",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": output_index,
+                                        "summary_index": 0,
+                                        "part": {"type": "summary_text", "text": ""},
+                                    })
+                                );
+                                items.push(ResponsesStreamItem {
+                                    output_index,
+                                    item_id: item_id.clone(),
+                                    kind: ResponsesStreamKind::Reasoning { text: String::new() },
+                                });
+                                let idx = items.len() - 1;
+                                reasoning_idx = Some(idx);
+                                idx
+                            }
+                        };
+                        let (item_id, output_index) = {
+                            let entry = &mut items[idx];
+                            if let ResponsesStreamKind::Reasoning { text } = &mut entry.kind {
+                                text.push_str(&reasoning);
+                            }
+                            (entry.item_id.clone(), entry.output_index)
+                        };
+                        emit_event!(
+                            seq,
+                            "response.reasoning_summary_text.delta",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "summary_index": 0,
+                                "delta": reasoning,
+                            })
+                        );
+                    }
+                    if let Some(content) = delta.content.filter(|c| !c.is_empty()) {
+                        let idx = match message_idx {
+                            Some(idx) => idx,
+                            None => {
+                                let output_index = items.len();
+                                let item_id = responses_api::new_item_id("msg");
+                                emit_event!(
+                                    seq,
+                                    "response.output_item.added",
+                                    json!({
+                                        "output_index": output_index,
+                                        "item": {
+                                            "id": item_id,
+                                            "type": "message",
+                                            "status": "in_progress",
+                                            "role": "assistant",
+                                            "content": [],
+                                        }
+                                    })
+                                );
+                                emit_event!(
+                                    seq,
+                                    "response.content_part.added",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": output_index,
+                                        "content_index": 0,
+                                        "part": {
+                                            "type": "output_text",
+                                            "text": "",
+                                            "annotations": [],
+                                        },
+                                    })
+                                );
+                                items.push(ResponsesStreamItem {
+                                    output_index,
+                                    item_id: item_id.clone(),
+                                    kind: ResponsesStreamKind::Message { text: String::new() },
+                                });
+                                let idx = items.len() - 1;
+                                message_idx = Some(idx);
+                                idx
+                            }
+                        };
+                        let (item_id, output_index) = {
+                            let entry = &mut items[idx];
+                            if let ResponsesStreamKind::Message { text } = &mut entry.kind {
+                                text.push_str(&content);
+                            }
+                            (entry.item_id.clone(), entry.output_index)
+                        };
+                        emit_event!(
+                            seq,
+                            "response.output_text.delta",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": 0,
+                                "delta": content,
+                                "logprobs": [],
+                            })
+                        );
+                    }
+                    if let Some(calls) = delta.tool_calls {
+                        for call in calls {
+                            let index = call
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize;
+                            if tool_slots.len() <= index {
+                                tool_slots.resize(index + 1, None);
+                            }
+                            let item_idx = match tool_slots[index] {
+                                Some(idx) => idx,
+                                None => {
+                                    let call_id = call
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(responses_api::new_call_id);
+                                    let name = call
+                                        .pointer("/function/name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let custom = custom_tools.contains(&name);
+                                    let output_index = items.len();
+                                    let item_id = responses_api::new_item_id(if custom {
+                                        "ctc"
+                                    } else {
+                                        "fc"
+                                    });
+                                    let added = if custom {
+                                        json!({
+                                            "id": item_id,
+                                            "type": "custom_tool_call",
+                                            "status": "in_progress",
+                                            "call_id": call_id,
+                                            "name": name,
+                                            "input": "",
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": item_id,
+                                            "type": "function_call",
+                                            "status": "in_progress",
+                                            "call_id": call_id,
+                                            "name": name,
+                                            "arguments": "",
+                                        })
+                                    };
+                                    emit_event!(
+                                        seq,
+                                        "response.output_item.added",
+                                        json!({"output_index": output_index, "item": added})
+                                    );
+                                    items.push(ResponsesStreamItem {
+                                        output_index,
+                                        item_id: item_id.clone(),
+                                        kind: ResponsesStreamKind::Function {
+                                            call_id,
+                                            name,
+                                            arguments: String::new(),
+                                            custom,
+                                        },
+                                    });
+                                    let idx = items.len() - 1;
+                                    tool_slots[index] = Some(idx);
+                                    idx
+                                }
+                            };
+                            let mut pending = None;
+                            {
+                                let entry = &mut items[item_idx];
+                                if let ResponsesStreamKind::Function {
+                                    name,
+                                    arguments,
+                                    custom,
+                                    ..
+                                } = &mut entry.kind
+                                {
+                                    if name.is_empty() {
+                                        if let Some(incoming_name) = call
+                                            .pointer("/function/name")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            *name = incoming_name.to_string();
+                                        }
+                                    }
+                                    if let Some(args) = call
+                                        .pointer("/function/arguments")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        arguments.push_str(args);
+                                        if !*custom {
+                                            pending = Some((
+                                                entry.item_id.clone(),
+                                                entry.output_index,
+                                                args.to_string(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((item_id, output_index, delta)) = pending {
+                                emit_event!(
+                                    seq,
+                                    "response.function_call_arguments.delta",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": output_index,
+                                        "delta": delta,
+                                    })
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !limit_provider.is_empty() && !limit_upstream.is_empty() {
+                        note_model_limit(&limits, &limit_provider, &limit_upstream, &err).await;
+                    }
+                    let message = err.to_string();
+                    let failed_response = responses_api::response_object(
+                        &id,
+                        created,
+                        &request,
+                        "failed",
+                        Vec::new(),
+                        None,
+                        None,
+                        Some(&json!({"code": "server_error", "message": message})),
+                    );
+                    emit_event!(
+                        seq,
+                        "response.failed",
+                        json!({"response": failed_response})
+                    );
+                    stream_error = Some(message);
+                    failed = true;
+                    break;
+                }
+            }
+        }
+
+        if !failed {
+            if items.is_empty() {
+                let output_index = 0;
+                let item_id = responses_api::new_item_id("msg");
+                emit_event!(
+                    seq,
+                    "response.output_item.added",
+                    json!({
+                        "output_index": output_index,
+                        "item": {
+                            "id": item_id,
+                            "type": "message",
+                            "status": "in_progress",
+                            "role": "assistant",
+                            "content": [],
+                        }
+                    })
+                );
+                emit_event!(
+                    seq,
+                    "response.content_part.added",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "part": {
+                            "type": "output_text",
+                            "text": "",
+                            "annotations": [],
+                        },
+                    })
+                );
+                items.push(ResponsesStreamItem {
+                    output_index,
+                    item_id,
+                    kind: ResponsesStreamKind::Message { text: String::new() },
+                });
+            }
+
+            let mut output_items: Vec<Value> = Vec::new();
+            for entry in items {
+                let output_index = entry.output_index;
+                let item_id = entry.item_id;
+                match entry.kind {
+                    ResponsesStreamKind::Reasoning { text } => {
+                        emit_event!(
+                            seq,
+                            "response.reasoning_summary_text.done",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "summary_index": 0,
+                                "text": text,
+                            })
+                        );
+                        emit_event!(
+                            seq,
+                            "response.reasoning_summary_part.done",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "summary_index": 0,
+                                "part": {"type": "summary_text", "text": text},
+                            })
+                        );
+                        let done =
+                            responses_api::reasoning_output_item(&item_id, &text, "completed");
+                        emit_event!(
+                            seq,
+                            "response.output_item.done",
+                            json!({"output_index": output_index, "item": done})
+                        );
+                        output_items.push(done);
+                    }
+                    ResponsesStreamKind::Message { text } => {
+                        emit_event!(
+                            seq,
+                            "response.output_text.done",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": 0,
+                                "text": text,
+                                "logprobs": [],
+                            })
+                        );
+                        emit_event!(
+                            seq,
+                            "response.content_part.done",
+                            json!({
+                                "item_id": item_id,
+                                "output_index": output_index,
+                                "content_index": 0,
+                                "part": {
+                                    "type": "output_text",
+                                    "text": text,
+                                    "annotations": [],
+                                },
+                            })
+                        );
+                        let done =
+                            responses_api::message_output_item(&item_id, &text, "completed");
+                        emit_event!(
+                            seq,
+                            "response.output_item.done",
+                            json!({"output_index": output_index, "item": done})
+                        );
+                        output_items.push(done);
+                    }
+                    ResponsesStreamKind::Function {
+                        call_id,
+                        name,
+                        arguments,
+                        custom,
+                    } => {
+                        let done = if custom {
+                            let input = responses_api::custom_tool_input(&arguments);
+                            if !input.is_empty() {
+                                emit_event!(
+                                    seq,
+                                    "response.custom_tool_call_input.delta",
+                                    json!({
+                                        "item_id": item_id,
+                                        "output_index": output_index,
+                                        "delta": input,
+                                    })
+                                );
+                            }
+                            emit_event!(
+                                seq,
+                                "response.custom_tool_call_input.done",
+                                json!({
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "input": input,
+                                })
+                            );
+                            responses_api::custom_tool_call_output_item(
+                                &item_id,
+                                &call_id,
+                                &name,
+                                &input,
+                                "completed",
+                            )
+                        } else {
+                            emit_event!(
+                                seq,
+                                "response.function_call_arguments.done",
+                                json!({
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "arguments": arguments,
+                                })
+                            );
+                            responses_api::function_call_output_item(
+                                &item_id,
+                                &call_id,
+                                &name,
+                                &arguments,
+                                "completed",
+                            )
+                        };
+                        emit_event!(
+                            seq,
+                            "response.output_item.done",
+                            json!({"output_index": output_index, "item": done})
+                        );
+                        output_items.push(done);
+                    }
+                }
+            }
+
+            let (status, incomplete) = match finish_reason.as_deref() {
+                Some("length") => ("incomplete", Some(json!({"reason": "max_output_tokens"}))),
+                Some("content_filter") => ("incomplete", Some(json!({"reason": "content_filter"}))),
+                _ => ("completed", None),
+            };
+            let raw_usage = usage.clone().unwrap_or_else(openai::zero_usage);
+            let response = responses_api::response_object(
+                &id,
+                created,
+                &request,
+                status,
+                output_items,
+                Some(&raw_usage),
+                incomplete.as_ref(),
+                None,
+            );
+            let event = if status == "completed" {
+                "response.completed"
+            } else {
+                "response.incomplete"
+            };
+            emit_event!(seq, event, json!({"response": response}));
+        }
+        let _ = seq;
+
+        log.status = if stream_error.is_some() {
+            "error".into()
+        } else {
+            "success".into()
+        };
+        log.http_status = if stream_error.is_some() { 502 } else { 200 };
+        log.duration_ms = started.elapsed().as_millis() as i64;
+        if let Some(usage) = usage.as_ref() {
+            let (prompt, completion, total) = usage_tokens(usage);
+            log.prompt_tokens = prompt;
+            log.completion_tokens = completion;
+            log.total_tokens = total;
+            log.cached_tokens = usage_cached_tokens(usage);
+            log.credits = usage_credits(usage);
+        }
+        log.error = stream_error;
+        stats.record(log);
     };
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -2685,6 +3343,92 @@ mod routing_tests {
         // Plan gates are account-specific: another account (or one added
         // later) may still serve the model, so no provider-wide ban.
         assert!(state.model_limits.lock().await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn responses_stream_emits_responses_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-responses-stream-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stats = Arc::new(StatsStore::load(&dir));
+        let deltas = vec![
+            Ok(ChatDelta {
+                reasoning_content: Some("think".into()),
+                ..Default::default()
+            }),
+            Ok(ChatDelta {
+                content: Some("hi".into()),
+                ..Default::default()
+            }),
+            Ok(ChatDelta {
+                tool_calls: Some(vec![json!({
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{\"a\":"}
+                })]),
+                ..Default::default()
+            }),
+            Ok(ChatDelta {
+                tool_calls: Some(vec![json!({
+                    "index": 0,
+                    "function": {"arguments": "1}"}
+                })]),
+                ..Default::default()
+            }),
+            Ok(ChatDelta {
+                finish_reason: Some("tool_calls".into()),
+                usage: Some(json!({
+                    "prompt_tokens": 2,
+                    "completion_tokens": 3,
+                    "total_tokens": 5,
+                })),
+                ..Default::default()
+            }),
+        ];
+        let response = responses_sse_response(
+            Box::pin(futures::stream::iter(deltas)),
+            "resp_test".into(),
+            1,
+            json!({"model": "m", "input": "hi"}),
+            stats,
+            Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            base_log("m", true),
+            std::time::Instant::now(),
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        for event in [
+            "event: response.created",
+            "event: response.reasoning_summary_text.delta",
+            "event: response.output_text.delta",
+            "event: response.function_call_arguments.delta",
+            "event: response.output_item.done",
+            "event: response.completed",
+        ] {
+            assert!(text.contains(event), "missing {event} in {text}");
+        }
+        assert!(!text.contains("data: [DONE]"));
+        let completed = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let response = &completed["response"];
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["output"].as_array().unwrap().len(), 3);
+        assert_eq!(response["output"][0]["type"], "reasoning");
+        assert_eq!(response["output"][1]["type"], "message");
+        assert_eq!(response["output"][2]["type"], "function_call");
+        assert_eq!(response["output"][2]["arguments"], "{\"a\":1}");
+        assert_eq!(response["usage"]["total_tokens"], 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 
