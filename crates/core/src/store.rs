@@ -168,6 +168,11 @@ pub struct StoreFile {
     /// a minimal payload with no models).
     #[serde(default)]
     pub model_cache: BTreeMap<String, ModelCacheEntry>,
+    /// Last successfully discovered model catalog per account. Accounts on the
+    /// same provider can differ (CN vs global, free vs paid), so routing needs
+    /// each account's own catalog instead of one shared provider list.
+    #[serde(default)]
+    pub account_model_cache: BTreeMap<String, ModelCacheEntry>,
 }
 
 pub struct Store {
@@ -220,6 +225,24 @@ impl Store {
         self.data.model_cache.get(provider).cloned()
     }
 
+    pub fn cached_account_models(&self, account_id: &str) -> Option<ModelCacheEntry> {
+        self.data.account_model_cache.get(account_id).cloned()
+    }
+
+    pub fn cache_account_models(&mut self, account_id: &str, models: Vec<RemoteModel>) -> bool {
+        if models.is_empty() {
+            return false;
+        }
+        self.data.account_model_cache.insert(
+            account_id.to_string(),
+            ModelCacheEntry {
+                models,
+                at: now_ms(),
+            },
+        );
+        true
+    }
+
     pub fn cache_models(&mut self, provider: &str, models: Vec<RemoteModel>) -> bool {
         if models.is_empty() {
             return false;
@@ -252,6 +275,7 @@ impl Store {
         self.data.accounts.retain(|a| a.id != id);
         let removed = self.data.accounts.len() != before;
         if removed {
+            self.data.account_model_cache.remove(id);
             self.save()?;
         }
         Ok(removed)
@@ -393,6 +417,28 @@ mod tests {
         assert_eq!(cached.models.len(), 1);
         assert_eq!(cached.models[0].id, "hy4std");
         assert!(!store.cache_models("workbuddy", Vec::new()));
+    }
+
+    #[test]
+    fn caches_per_account_catalog_independently() {
+        let mut store = Store {
+            path: PathBuf::from("/tmp/apiproxy-account-cache-test.json"),
+            data: StoreFile::default(),
+        };
+        assert!(store.cache_account_models("cn", vec![RemoteModel::simple("kimi-k3.1-pro")]));
+        assert!(store.cache_account_models("global", vec![RemoteModel::simple("glm-5.3")]));
+        assert_eq!(
+            store
+                .cached_account_models("cn")
+                .unwrap()
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["kimi-k3.1-pro"]
+        );
+        assert_eq!(store.cached_account_models("global").unwrap().models.len(), 1);
+        assert!(!store.cache_account_models("global", Vec::new()));
     }
 
     #[test]

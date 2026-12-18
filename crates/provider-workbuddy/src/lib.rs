@@ -726,11 +726,34 @@ fn fmt_num(value: f64) -> String {
     }
 }
 
+fn looks_like_model_plan_gate(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let mentions_model = body.contains("模型") || lower.contains("model");
+    let mentions_denial = body.contains("不可用")
+        || body.contains("不支持")
+        || body.contains("无权限")
+        || body.contains("订阅")
+        || body.contains("套餐")
+        || lower.contains("pricingurl")
+        || lower.contains("not available")
+        || lower.contains("not supported")
+        || lower.contains("subscription")
+        || lower.contains("permission")
+        || lower.contains("plan");
+    mentions_model && mentions_denial || lower.contains("pricingurl")
+}
+
 fn classify(status: u16, body: &str) -> ProviderError {
     let msg = format!(
         "HTTP {status}: {}",
         body.chars().take(400).collect::<String>()
     );
+    // A model/plan gate can ride 401/403; keep it as an account-scoped bad
+    // request instead of treating it as an invalid credential that disables
+    // the account.
+    if matches!(status, 401 | 403) && looks_like_model_plan_gate(body) {
+        return ProviderError::BadRequest(msg);
+    }
     match status {
         401 | 403 => ProviderError::Auth(msg),
         429 => ProviderError::RateLimited {
@@ -2620,6 +2643,14 @@ mod tests {
         assert!(ids.contains("mimo-v2.6-pro"));
         assert!(ids.contains("default"));
         assert!(!ids.contains("hy3"));
+    }
+
+    #[test]
+    fn classifies_model_plan_gate_403_as_bad_request() {
+        let err = classify(403, r#"{"code":"112","msg":"model not available for plan"}"#);
+        assert!(matches!(err, ProviderError::BadRequest(_)));
+        let auth = classify(403, r#"{"code":"401","msg":"unauthorized"}"#);
+        assert!(matches!(auth, ProviderError::Auth(_)));
     }
 
     #[test]

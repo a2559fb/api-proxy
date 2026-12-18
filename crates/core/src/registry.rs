@@ -15,6 +15,27 @@ use crate::provider::RemoteModel;
 pub struct ModelVariant {
     pub provider: String,
     pub model: RemoteModel,
+    /// Accounts whose own catalog advertised this model. Empty means the
+    /// provider-wide catalog (cached/fallback) and applies to every account.
+    pub accounts: Vec<String>,
+}
+
+/// One account's discovered model catalog.
+#[derive(Debug, Clone)]
+pub struct AccountCatalog {
+    pub account_id: String,
+    pub models: Vec<RemoteModel>,
+}
+
+/// Models reported by one provider. When `accounts` is non-empty the catalogs
+/// are authoritative per account; `models` is only used when no account-level
+/// catalog is available (provider cache / static fallback).
+#[derive(Debug, Clone)]
+pub struct ProviderContribution {
+    pub provider: String,
+    pub models: Vec<RemoteModel>,
+    pub accounts: Vec<AccountCatalog>,
+    pub fallback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +56,18 @@ pub struct ModelEntry {
 impl ModelEntry {
     pub fn providers(&self) -> Vec<String> {
         self.variants.iter().map(|v| v.provider.clone()).collect()
+    }
+
+    pub fn accounts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in &self.variants {
+            for id in &v.accounts {
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn aliases(&self) -> Vec<String> {
@@ -173,39 +206,83 @@ fn pick_name(variants: &[ModelVariant], exposed_id: &str) -> String {
 
 impl ModelRegistry {
     pub fn build(contributions: Vec<(String, Vec<RemoteModel>, bool)>) -> Self {
+        Self::build_scoped(
+            contributions
+                .into_iter()
+                .map(|(provider, models, fallback)| ProviderContribution {
+                    provider,
+                    models,
+                    accounts: Vec::new(),
+                    fallback,
+                })
+                .collect(),
+        )
+    }
+
+    /// Build the merged catalog from per-account provider catalogs. Accounts
+    /// that advertise the same model are collected into one variant so routing
+    /// can restrict the account pool to accounts that actually support it.
+    pub fn build_scoped(contributions: Vec<ProviderContribution>) -> Self {
         // provider -> canonical key -> first model (dedupes within a provider)
         let mut groups: Vec<ModelEntry> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut used_fallback = false;
 
-        for (provider, models, fallback) in contributions {
-            used_fallback |= fallback;
-            let mut seen_in_provider = std::collections::HashSet::new();
-            for model in models {
-                let normalized = normalize_model_id(&model.id);
-                if normalized.is_empty() {
-                    continue;
+        for contribution in contributions {
+            used_fallback |= contribution.fallback;
+            let catalogs: Vec<(Option<String>, Vec<RemoteModel>)> = if contribution.accounts.is_empty()
+            {
+                vec![(None, contribution.models)]
+            } else {
+                contribution
+                    .accounts
+                    .into_iter()
+                    .map(|catalog| (Some(catalog.account_id), catalog.models))
+                    .collect()
+            };
+            let mut local_variants: Vec<ModelVariant> = Vec::new();
+            let mut local_index: HashMap<String, usize> = HashMap::new();
+            for (account_id, models) in catalogs {
+                let mut seen_in_account = std::collections::HashSet::new();
+                for model in models {
+                    let normalized = normalize_model_id(&model.id);
+                    if normalized.is_empty() {
+                        continue;
+                    }
+                    let key = identity_key(&normalized);
+                    if !seen_in_account.insert(key.clone()) {
+                        continue;
+                    }
+                    match local_index.get(&key) {
+                        Some(i) => {
+                            if let Some(account_id) = &account_id {
+                                if !local_variants[*i].accounts.contains(account_id) {
+                                    local_variants[*i].accounts.push(account_id.clone());
+                                }
+                            }
+                        }
+                        None => {
+                            local_index.insert(key, local_variants.len());
+                            local_variants.push(ModelVariant {
+                                provider: contribution.provider.clone(),
+                                model,
+                                accounts: account_id.iter().cloned().collect(),
+                            });
+                        }
+                    }
                 }
-                let key = identity_key(&normalized);
-                let variant_key = format!("{provider}\u{0}{key}");
-                if !seen_in_provider.insert(variant_key) {
-                    continue;
-                }
+            }
+            for variant in local_variants {
+                let key = identity_key(&normalize_model_id(&variant.model.id));
                 match index.get(&key) {
-                    Some(i) => groups[*i].variants.push(ModelVariant {
-                        provider: provider.clone(),
-                        model,
-                    }),
+                    Some(i) => groups[*i].variants.push(variant),
                     None => {
                         index.insert(key.clone(), groups.len());
                         groups.push(ModelEntry {
                             exposed_id: String::new(),
                             name: String::new(),
                             canonical_key: key,
-                            variants: vec![ModelVariant {
-                                provider: provider.clone(),
-                                model,
-                            }],
+                            variants: vec![variant],
                             context_length: None,
                             reasoning: false,
                             vision: false,
@@ -505,6 +582,37 @@ mod tests {
         assert_ne!(
             registry.resolve("hy4flash").unwrap().0.exposed_id,
             registry.resolve("hy4flash-free").unwrap().0.exposed_id
+        );
+    }
+
+    #[test]
+    fn account_catalogs_scope_model_variants() {
+        let registry = ModelRegistry::build_scoped(vec![ProviderContribution {
+            provider: "workbuddy".into(),
+            models: Vec::new(),
+            accounts: vec![
+                AccountCatalog {
+                    account_id: "cn".into(),
+                    models: vec![model("kimi-k3.1-pro"), model("glm-5.3")],
+                },
+                AccountCatalog {
+                    account_id: "global".into(),
+                    models: vec![model("glm-5.3")],
+                },
+            ],
+            fallback: false,
+        }]);
+
+        let (kimi, kimi_variants) = registry.resolve("Kimi-K3.1-Pro").unwrap();
+        assert_eq!(kimi.exposed_id, "Kimi-K3.1-Pro");
+        assert_eq!(kimi_variants.len(), 1);
+        assert_eq!(kimi_variants[0].accounts, vec!["cn".to_string()]);
+
+        let (_, glm_variants) = registry.resolve("GLM-5.3").unwrap();
+        assert_eq!(glm_variants.len(), 1);
+        assert_eq!(
+            glm_variants[0].accounts,
+            vec!["cn".to_string(), "global".to_string()]
         );
     }
 

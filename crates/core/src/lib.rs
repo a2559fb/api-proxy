@@ -15,7 +15,9 @@ pub use provider::{
     account_view, AccountView, Balance, ChatDelta, ChatStream, CheckinOutcome, LoginAccount,
     LoginPoll, LoginStart, Provider, ProviderError, RemoteModel,
 };
-pub use registry::{ModelEntry, ModelRegistry, ProviderModelStatus};
+pub use registry::{
+    AccountCatalog, ModelEntry, ModelRegistry, ProviderContribution, ProviderModelStatus,
+};
 pub use store::{
     data_dir, now_ms, today_local, Account, CheckinRecord, ProviderSettings, Settings, Store,
     StoreFile,

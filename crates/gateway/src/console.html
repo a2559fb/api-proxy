@@ -195,7 +195,8 @@
         <h2 style="margin:0">合并后的模型</h2>
         <button class="btn secondary small" id="refresh-models">刷新模型</button>
       </div>
-      <div id="models-meta" class="hint" style="margin-bottom:10px"></div>
+      <div id="models-meta" class="hint" style="margin-bottom:6px"></div>
+      <div class="hint" style="margin-bottom:10px">可用账号按各账号实际模型目录展示；国内/国际或免费/付费账号可调用的模型可能不同，路由只会选择支持该模型的账号。</div>
       <div id="models-table"></div>
     </div>
   </section>
@@ -367,7 +368,7 @@ function renderAccounts() {
       <tr>
         <td class="mono">${esc(a.id)}</td>
         <td>${esc(a.provider_name)}</td>
-        <td>${esc(a.name)}<div class="muted mono">${esc(a.credential_hint)}</div></td>
+        <td>${esc(a.name)} ${a.region ? `<span class="badge">${esc(regionText(a.region))}</span>` : ""}<div class="muted mono">${esc(a.credential_hint)}${a.model_count != null ? ` · ${esc(a.model_count)} 模型` : ""}</div></td>
         <td><span class="badge ${esc(a.status)}">${esc(statusText(a.status))}</span>
           ${a.last_error ? `<div class="muted" style="font-size:11px;max-width:240px">${esc(a.last_error)}</div>` : ""}</td>
         <td class="hide-sm">${a.last_checkin ? esc(a.last_checkin.message) : '<span class="muted">-</span>'}</td>
@@ -402,6 +403,31 @@ function renderLoginProviders() {
 
 function statusText(status) {
   return ({ active: "正常", cooldown: "冷却中", disabled: "已停用" })[status] || status;
+}
+
+function regionText(region) {
+  const r = String(region || "").toLowerCase();
+  if (r === "cn") return "国内";
+  if (r === "global" || r === "intl" || r === "international" || r === "saas") return "国际";
+  return region || "-";
+}
+
+function renderModelAccounts(m) {
+  const variants = m.variants || [];
+  if (!variants.length) return '<span class="muted">全部账号</span>';
+  return variants.map((v) => {
+    const accounts = v.accounts || [];
+    const chips = accounts.length
+      ? accounts.map((a) => {
+          const region = a.region ? `${regionText(a.region)} · ` : "";
+          const cls = a.denied ? "disabled" : (a.available === false ? "cooldown" : "active");
+          const suffix = a.denied ? " 不可用" : (a.available === false ? " 停用" : "");
+          const title = a.denied_reason || (a.enabled === false ? "账号已停用" : "");
+          return `<span class="badge ${cls}" title="${esc(title)}">${esc(region + a.name)}${esc(suffix)}</span>`;
+        }).join(" ")
+      : `<span class="muted">${v.scoped ? "无可用账号" : "全部账号"}</span>`;
+    return `<div style="margin:2px 0"><span class="mono">${esc(v.provider)}</span> ${chips}</div>`;
+  }).join("");
 }
 
 function vendorOf(m) {
@@ -443,6 +469,7 @@ function renderModels() {
           <tr>
             <td class="mono">${esc(m.id)} ${m.merged ? '<span class="badge active">合并</span>' : ""}</td>
             <td>${esc(providers)}</td>
+            <td class="hide-sm">${renderModelAccounts(m)}</td>
             <td class="mono hide-sm">${esc(upstreams)}</td>
             <td class="hide-sm">${m.reasoning ? '<span class="badge">推理</span>' : ""} ${m.vision ? '<span class="badge">视觉</span>' : ""}</td>
           </tr>`;
@@ -450,7 +477,7 @@ function renderModels() {
       return `<details class="vendor-group">
         <summary>${esc(vendor)} <span class="muted">${models.length} 个模型</span></summary>
         <div class="table-wrap"><table>
-          <thead><tr><th>模型 ID</th><th>提供商</th><th class="hide-sm">上游 ID</th><th class="hide-sm">能力</th></tr></thead>
+          <thead><tr><th>模型 ID</th><th>提供商</th><th class="hide-sm">可用账号</th><th class="hide-sm">上游 ID</th><th class="hide-sm">能力</th></tr></thead>
           <tbody>${rows}</tbody></table></div>
       </details>`;
     }).join("");

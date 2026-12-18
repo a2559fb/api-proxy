@@ -237,6 +237,7 @@ async fn serve(cli: Cli, port_override: Option<u16>) -> Result<()> {
         stats: Arc::new(crate::stats::StatsStore::load(&dir)),
         credits: tokio::sync::Mutex::new(None),
         model_limits: Arc::new(tokio::sync::Mutex::new(Default::default())),
+        account_model_limits: Arc::new(tokio::sync::Mutex::new(Default::default())),
         session_pins: Arc::new(tokio::sync::Mutex::new(Default::default())),
     });
 

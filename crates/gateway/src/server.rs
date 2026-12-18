@@ -14,6 +14,7 @@ use futures::future::join_all;
 use futures::StreamExt;
 use gateway_core::openai;
 use gateway_core::provider::{account_view, AccountView};
+use gateway_core::registry::{AccountCatalog, ProviderContribution};
 use gateway_core::responses as responses_api;
 use gateway_core::{
     Account, ChatDelta, CheckinRecord, LoginPoll, ModelRegistry, Provider, ProviderError,
@@ -69,6 +70,9 @@ pub struct AppState {
     pub stats: Arc<StatsStore>,
     pub credits: tokio::sync::Mutex<Option<CreditSnapshot>>,
     pub model_limits: ModelLimits,
+    /// Per-account model denials (e.g. a free global account cannot call a
+    /// model its CN sibling can), keyed by provider + account + model.
+    pub account_model_limits: ModelLimits,
     pub session_pins: SessionPins,
 }
 
@@ -177,11 +181,29 @@ async fn health() -> Json<Value> {
 // Model registry
 // ---------------------------------------------------------------------------
 
-/// Fetch models for every enabled provider. Uses the first working account per
-/// provider; falls back to the provider's static list when the live call fails.
+fn merge_model_lists(catalogs: &[AccountCatalog]) -> Vec<RemoteModel> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for catalog in catalogs {
+        for model in &catalog.models {
+            let key = gateway_core::registry::normalize_model_id(&model.id);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            out.push(model.clone());
+        }
+    }
+    out
+}
+
+/// Fetch models for every enabled provider. Each enabled account is queried
+/// separately because CN/global and free/paid accounts can expose different
+/// catalogs under the same provider; routing and the Console use those
+/// per-account scopes. Falls back to per-account cache, then provider cache /
+/// static fallback when a live call fails.
 pub async fn refresh_registry(state: &AppState) -> ModelRegistry {
     let mut contributions = Vec::new();
-    let mut statuses = Vec::new();
+    let mut statuses: Vec<(String, String, Option<String>)> = Vec::new();
     for provider in &state.providers {
         // Snapshot settings and owned account views, then release the store
         // lock before any network call.
@@ -193,7 +215,7 @@ pub async fn refresh_registry(state: &AppState) -> ModelRegistry {
                     .data
                     .accounts
                     .iter()
-                    .filter(|a| a.provider == provider.id() && a.available(gateway_core::now_ms()))
+                    .filter(|a| a.provider == provider.id() && a.enabled)
                     .map(|a| view_owned(account_view(&store, a)))
                     .collect()
             } else {
@@ -202,80 +224,168 @@ pub async fn refresh_registry(state: &AppState) -> ModelRegistry {
             (enabled, accounts)
         };
         if !enabled {
-            statuses.push((provider.id().to_string(), "disabled".to_string(), 0, None));
+            statuses.push((provider.id().to_string(), "disabled".to_string(), None));
             continue;
         }
 
-        let mut fetched: Option<Vec<RemoteModel>> = None;
-        let mut last_error: Option<String> = None;
-        for account in &accounts {
-            match provider.models(&state.client, &account.as_view()).await {
+        let (provider_cache, cached_by_account): (Option<Vec<RemoteModel>>, HashMap<String, Vec<RemoteModel>>) = {
+            let store = state.store.read().unwrap();
+            let provider_cache = store
+                .cached_models(provider.id())
+                .map(|entry| entry.models)
+                .filter(|models| !models.is_empty());
+            let cached_by_account = accounts
+                .iter()
+                .filter_map(|account| {
+                    store
+                        .cached_account_models(&account.id)
+                        .map(|entry| entry.models)
+                        .filter(|models| !models.is_empty())
+                        .map(|models| (account.id.clone(), models))
+                })
+                .collect();
+            (provider_cache, cached_by_account)
+        };
+
+        let fetched = join_all(accounts.iter().map(|account| {
+            let view = account.as_view();
+            let client = &state.client;
+            let id = account.id.clone();
+            let name = account.name.clone();
+            async move { (id, name, provider.models(client, &view).await) }
+        }))
+        .await;
+
+        let mut catalogs: Vec<AccountCatalog> = Vec::new();
+        let mut persist_catalogs: Vec<AccountCatalog> = Vec::new();
+        let mut live_caches: Vec<(String, Vec<RemoteModel>)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut live_accounts = 0usize;
+        let mut cached_accounts = 0usize;
+        let mut fallback_accounts = 0usize;
+
+        for (account_id, account_name, result) in fetched {
+            match result {
                 Ok(models) if !models.is_empty() => {
-                    fetched = Some(models);
-                    break;
+                    live_accounts += 1;
+                    live_caches.push((account_id.clone(), models.clone()));
+                    persist_catalogs.push(AccountCatalog {
+                        account_id: account_id.clone(),
+                        models: models.clone(),
+                    });
+                    catalogs.push(AccountCatalog { account_id, models });
                 }
                 Ok(_) => {
-                    last_error = Some("上游返回空模型列表".into());
+                    errors.push(format!("{account_name}: 上游返回空模型列表"));
+                    if let Some(models) = cached_by_account.get(&account_id).cloned() {
+                        cached_accounts += 1;
+                        persist_catalogs.push(AccountCatalog {
+                            account_id: account_id.clone(),
+                            models: models.clone(),
+                        });
+                        catalogs.push(AccountCatalog { account_id, models });
+                    } else {
+                        fallback_accounts += 1;
+                        catalogs.push(AccountCatalog {
+                            account_id,
+                            models: provider.fallback_models(),
+                        });
+                    }
                 }
                 Err(err) => {
-                    last_error = Some(err.to_string());
-                }
-            }
-        }
-        match fetched {
-            Some(models) => {
-                let count = models.len();
-                tracing::info!(
-                    provider = provider.id(),
-                    count,
-                    "models refreshed (dynamic)"
-                );
-                // Persist the last known-good catalog; a later minimal
-                // `/v3/config` response must not regress to a stale list.
-                {
-                    let mut store = state.store.write().unwrap();
-                    if store.cache_models(provider.id(), models.clone()) {
-                        if let Err(err) = store.save() {
-                            tracing::warn!(provider = provider.id(), error = %err, "failed to save model cache");
-                        }
-                    }
-                }
-                contributions.push((provider.id().to_string(), models, false));
-                statuses.push((
-                    provider.id().to_string(),
-                    "dynamic".to_string(),
-                    count,
-                    None,
-                ));
-            }
-            None => {
-                let cache = state.store.read().unwrap().cached_models(provider.id());
-                let (models, source, fallback_flag) = match cache {
-                    Some(entry) if !entry.models.is_empty() => (entry.models, "cache", false),
-                    _ => (provider.fallback_models(), "fallback", true),
-                };
-                let count = models.len();
-                let error = last_error.or_else(|| {
-                    if accounts.is_empty() {
-                        Some("没有可用账号".into())
+                    errors.push(format!("{account_name}: {err}"));
+                    if let Some(models) = cached_by_account.get(&account_id).cloned() {
+                        cached_accounts += 1;
+                        persist_catalogs.push(AccountCatalog {
+                            account_id: account_id.clone(),
+                            models: models.clone(),
+                        });
+                        catalogs.push(AccountCatalog { account_id, models });
                     } else {
-                        None
+                        fallback_accounts += 1;
+                        catalogs.push(AccountCatalog {
+                            account_id,
+                            models: provider.fallback_models(),
+                        });
                     }
-                });
-                tracing::warn!(
-                    provider = provider.id(),
-                    count,
-                    source,
-                    error = ?error,
-                    "model discovery failed; using cached/fallback catalog"
-                );
-                contributions.push((provider.id().to_string(), models, fallback_flag));
-                statuses.push((provider.id().to_string(), source.to_string(), count, error));
+                }
             }
         }
+
+        let mut provider_models = merge_model_lists(&catalogs);
+        let mut fallback_used = fallback_accounts > 0;
+        let mut source = if live_accounts > 0 {
+            "dynamic"
+        } else if cached_accounts > 0 {
+            "cache"
+        } else {
+            "fallback"
+        };
+        if accounts.is_empty() || provider_models.is_empty() {
+            if let Some(models) = provider_cache {
+                provider_models = models;
+                source = "cache";
+                fallback_used = false;
+            } else {
+                provider_models = provider.fallback_models();
+                source = "fallback";
+                fallback_used = true;
+            }
+        }
+        let persist_models = merge_model_lists(&persist_catalogs);
+        if !live_caches.is_empty() || !persist_models.is_empty() {
+            let mut store = state.store.write().unwrap();
+            for (account_id, models) in &live_caches {
+                store.cache_account_models(account_id, models.clone());
+            }
+            if !persist_models.is_empty() {
+                // Keep the provider-level cache as the union of account
+                // catalogs for when all accounts are removed/disabled.
+                store.cache_models(provider.id(), persist_models);
+            }
+            if let Err(err) = store.save() {
+                tracing::warn!(provider = provider.id(), error = %err, "failed to save model cache");
+            }
+        }
+
+        let error = if errors.is_empty() {
+            if accounts.is_empty() {
+                Some("没有可用账号".into())
+            } else {
+                None
+            }
+        } else {
+            Some(errors.join("；"))
+        };
+        tracing::info!(
+            provider = provider.id(),
+            count = provider_models.len(),
+            source,
+            live_accounts,
+            cached_accounts,
+            fallback_accounts,
+            "models refreshed"
+        );
+        contributions.push(ProviderContribution {
+            provider: provider.id().to_string(),
+            models: provider_models,
+            accounts: catalogs,
+            fallback: fallback_used,
+        });
+        statuses.push((provider.id().to_string(), source.to_string(), error));
     }
-    let mut registry = ModelRegistry::build(contributions);
-    for (provider, source, count, error) in statuses {
+    let mut registry = ModelRegistry::build_scoped(contributions);
+    let counts: Vec<usize> = statuses
+        .iter()
+        .map(|(provider_id, _, _)| {
+            registry
+                .entries()
+                .iter()
+                .filter(|entry| entry.variants.iter().any(|v| v.provider == *provider_id))
+                .count()
+        })
+        .collect();
+    for ((provider, source, error), count) in statuses.into_iter().zip(counts) {
         registry.set_source(provider, source, count, error);
     }
     registry
@@ -388,10 +498,26 @@ fn below_reserve(account: &Account, snapshot: Option<&CreditSnapshot>) -> bool {
         .unwrap_or(false)
 }
 
-async fn ordered_candidates(state: &AppState, provider: &str) -> Vec<Account> {
+async fn ordered_candidates_for(
+    state: &AppState,
+    provider: &str,
+    upstream_model: &str,
+    scope: &[String],
+) -> Vec<Account> {
     let snapshot = state.credits.lock().await.clone();
     let mut accounts = candidate_accounts(state, provider);
+    if !scope.is_empty() {
+        accounts.retain(|account| scope.iter().any(|id| id == &account.id));
+    }
     accounts.retain(|account| !below_reserve(account, snapshot.as_ref()));
+    if !upstream_model.is_empty() {
+        let now = gateway_core::now_ms();
+        let mut limits = state.account_model_limits.lock().await;
+        limits.retain(|_, limit| limit.until_ms > now);
+        accounts.retain(|account| {
+            !limits.contains_key(&account_limit_key(provider, &account.id, upstream_model))
+        });
+    }
     if accounts.len() <= 1 {
         return accounts;
     }
@@ -402,6 +528,11 @@ async fn ordered_candidates(state: &AppState, provider: &str) -> Vec<Account> {
     let mut ordered = accounts[start..].to_vec();
     ordered.extend_from_slice(&accounts[..start]);
     ordered
+}
+
+#[cfg(test)]
+async fn ordered_candidates(state: &AppState, provider: &str) -> Vec<Account> {
+    ordered_candidates_for(state, provider, "", &[]).await
 }
 
 fn mark_failure(state: &AppState, account_id: &str, err: &ProviderError) {
@@ -476,6 +607,16 @@ async fn open_stream(
                             Some((duration, reason)) => limit_hint = Some((duration, reason)),
                             None => all_limited = false,
                         }
+                        if is_account_model_denial(&err) {
+                            record_account_model_denial(
+                                &state.account_model_limits,
+                                provider.id(),
+                                &account.id,
+                                upstream_model,
+                                &err,
+                            )
+                            .await;
+                        }
                         mark_failure(state, &account.id, &err);
                         last_err = err;
                         continue;
@@ -508,6 +649,16 @@ async fn open_stream(
                 match limit_from_error(&err) {
                     Some((duration, reason)) => limit_hint = Some((duration, reason)),
                     None => all_limited = false,
+                }
+                if is_account_model_denial(&err) {
+                    record_account_model_denial(
+                        &state.account_model_limits,
+                        provider.id(),
+                        &account.id,
+                        upstream_model,
+                        &err,
+                    )
+                    .await;
                 }
                 mark_failure(state, &account.id, &err);
                 last_err = err;
@@ -594,6 +745,63 @@ async fn note_model_limit(
     }
 }
 
+const ACCOUNT_MODEL_DENIAL_MS: i64 = 30 * 60 * 1000;
+
+fn account_limit_key(provider: &str, account_id: &str, upstream_model: &str) -> String {
+    format!("{provider}\u{0}{account_id}\u{0}{upstream_model}")
+}
+
+/// Whether an error means this particular account is not entitled to the
+/// model (free plan / region restriction), as opposed to a bad client request
+/// or a provider-wide rate limit. Such errors must stay account-scoped.
+fn is_account_model_denial(err: &ProviderError) -> bool {
+    let ProviderError::BadRequest(message) = err else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let mentions_model = message.contains("模型") || lower.contains("model");
+    let mentions_denial = message.contains("不可用")
+        || message.contains("不支持")
+        || message.contains("无权限")
+        || message.contains("订阅")
+        || message.contains("套餐")
+        || lower.contains("pricingurl")
+        || lower.contains("subscription")
+        || lower.contains("not available")
+        || lower.contains("not supported")
+        || lower.contains("permission")
+        || lower.contains("plan")
+        || lower.contains("upgrade");
+    (mentions_model && mentions_denial)
+        || message.contains("订阅")
+        || lower.contains("pricingurl")
+        || lower.contains("upgrade your plan")
+}
+
+async fn record_account_model_denial(
+    limits: &ModelLimits,
+    provider: &str,
+    account_id: &str,
+    upstream_model: &str,
+    err: &ProviderError,
+) {
+    let reason = err.to_string();
+    tracing::warn!(
+        provider,
+        account_id,
+        upstream_model,
+        reason = %reason.chars().take(200).collect::<String>(),
+        "account lacks access to model; skipping it for this model"
+    );
+    limits.lock().await.insert(
+        account_limit_key(provider, account_id, upstream_model),
+        ModelLimit {
+            until_ms: gateway_core::now_ms() + ACCOUNT_MODEL_DENIAL_MS,
+            reason: reason.chars().take(300).collect(),
+        },
+    );
+}
+
 fn session_key(headers: &HeaderMap, request: &Value, model: &str) -> String {
     let explicit = headers
         .get("x-session-id")
@@ -640,7 +848,16 @@ fn session_key(headers: &HeaderMap, request: &Value, model: &str) -> String {
     format!("{model}:h:{:x}", hasher.finish())
 }
 
+#[cfg(test)]
 fn provider_credit_score(snapshot: &Option<CreditSnapshot>, provider: &str) -> f64 {
+    provider_credit_score_for(snapshot, provider, &[])
+}
+
+fn provider_credit_score_for(
+    snapshot: &Option<CreditSnapshot>,
+    provider: &str,
+    scope: &[String],
+) -> f64 {
     let Some(snapshot) = snapshot else {
         return 0.0;
     };
@@ -652,15 +869,32 @@ fn provider_credit_score(snapshot: &Option<CreditSnapshot>, provider: &str) -> f
         .iter()
         .filter(|row| row.get("provider").and_then(Value::as_str) == Some(provider))
         .filter(|row| row.get("unit").and_then(Value::as_str) == Some("credits"))
+        .filter(|row| {
+            scope.is_empty()
+                || row
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .map(|id| scope.iter().any(|scope_id| scope_id == id))
+                    .unwrap_or(false)
+        })
         .filter_map(|row| row.get("credits").and_then(Value::as_f64))
         .sum()
 }
 
-async fn order_variants(
+#[derive(Clone)]
+struct RouteVariant {
+    provider: String,
+    upstream_model: String,
+    /// Accounts whose discovered catalog includes this model. Empty = any
+    /// account of the provider (provider-wide fallback/cache catalog).
+    accounts: Vec<String>,
+}
+
+async fn order_route_variants(
     state: &AppState,
-    variants: &[(String, String)],
+    variants: &[RouteVariant],
     session: &str,
-) -> Result<Vec<(String, String)>, (i64, String)> {
+) -> Result<Vec<RouteVariant>, (i64, String)> {
     let now = gateway_core::now_ms();
     let pin = {
         let mut pins = state.session_pins.lock().await;
@@ -674,9 +908,11 @@ async fn order_variants(
         limits.clone()
     };
 
-    let mut available: Vec<(usize, (String, String), f64, bool)> = Vec::new();
+    let mut available: Vec<(usize, RouteVariant, f64, bool)> = Vec::new();
     let mut earliest: Option<(i64, String)> = None;
-    for (index, (provider, upstream)) in variants.iter().enumerate() {
+    for (index, variant) in variants.iter().enumerate() {
+        let provider = &variant.provider;
+        let upstream = &variant.upstream_model;
         if let Some(limit) = limits.get(&limit_key(provider, upstream)) {
             let entry = (limit.until_ms, limit.reason.clone());
             if earliest
@@ -692,8 +928,8 @@ async fn order_variants(
             .as_ref()
             .map(|p| p.provider == *provider && p.upstream_model == *upstream)
             .unwrap_or(false);
-        let score = provider_credit_score(&credits, provider);
-        available.push((index, (provider.clone(), upstream.clone()), score, pinned));
+        let score = provider_credit_score_for(&credits, provider, &variant.accounts);
+        available.push((index, variant.clone(), score, pinned));
     }
     if available.is_empty() {
         return Err(earliest.unwrap_or((now + 60_000, "所有提供商当前不可用".into())));
@@ -703,9 +939,29 @@ async fn order_variants(
             .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| a.0.cmp(&b.0))
     });
-    Ok(available
+    Ok(available.into_iter().map(|(_, variant, _, _)| variant).collect())
+}
+
+/// Provider-level ordering kept for tests and callers that do not care about
+/// per-account model scopes.
+#[cfg(test)]
+async fn order_variants(
+    state: &AppState,
+    variants: &[(String, String)],
+    session: &str,
+) -> Result<Vec<(String, String)>, (i64, String)> {
+    let routes: Vec<RouteVariant> = variants
+        .iter()
+        .map(|(provider, upstream)| RouteVariant {
+            provider: provider.clone(),
+            upstream_model: upstream.clone(),
+            accounts: Vec::new(),
+        })
+        .collect();
+    let ordered = order_route_variants(state, &routes, session).await?;
+    Ok(ordered
         .into_iter()
-        .map(|(_, variant, _, _)| variant)
+        .map(|variant| (variant.provider, variant.upstream_model))
         .collect())
 }
 
@@ -903,7 +1159,7 @@ async fn run_chat_inner(
         );
     }
     struct RoutePlan {
-        variants: Vec<(String, String)>,
+        variants: Vec<RouteVariant>,
     }
     let plan = {
         let registry = state.registry.read().unwrap();
@@ -912,7 +1168,11 @@ async fn run_chat_inner(
             .map(|(_entry, variants)| RoutePlan {
                 variants: variants
                     .into_iter()
-                    .map(|v| (v.provider.clone(), v.model.upstream_id.clone()))
+                    .map(|v| RouteVariant {
+                        provider: v.provider.clone(),
+                        upstream_model: v.model.upstream_id.clone(),
+                        accounts: v.accounts.clone(),
+                    })
                     .collect(),
             })
     };
@@ -935,7 +1195,7 @@ async fn run_chat_inner(
     };
 
     let session = session_key(&headers, &request, model_id);
-    let ordered = match order_variants(&state, &plan.variants, &session).await {
+    let ordered = match order_route_variants(&state, &plan.variants, &session).await {
         Ok(variants) => variants,
         Err((until, reason)) => {
             let when = chrono::DateTime::from_timestamp_millis(until)
@@ -947,7 +1207,7 @@ async fn run_chat_inner(
                 .unwrap_or_else(|| until.to_string());
             let msg = format!("模型 {model_id} 处于时段限额：{reason}；最早恢复 {when}");
             let mut log = base_log(model_id, wants_stream);
-            log.provider = plan.variants.first().map(|(p, _)| p.clone());
+            log.provider = plan.variants.first().map(|v| v.provider.clone());
             finish_chat_log(&state, log, started, "error", 429, None, Some(msg.clone()));
             return json_error(StatusCode::TOO_MANY_REQUESTS, msg, "rate_limit_error");
         }
@@ -956,7 +1216,9 @@ async fn run_chat_inner(
     let mut stream_result: Option<ChatStreamResult> = None;
     let mut last_err: Option<ProviderError> = None;
     let mut unavailable: Vec<String> = Vec::new();
-    for (variant_provider, upstream_model) in &ordered {
+    for variant in &ordered {
+        let variant_provider = &variant.provider;
+        let upstream_model = &variant.upstream_model;
         let Some(provider) = state.provider(variant_provider) else {
             unavailable.push(format!("{variant_provider}: 未加载"));
             continue;
@@ -971,7 +1233,9 @@ async fn run_chat_inner(
             unavailable.push(format!("{variant_provider}: 已停用"));
             continue;
         }
-        let accounts = ordered_candidates(&state, variant_provider).await;
+        let accounts =
+            ordered_candidates_for(&state, variant_provider, upstream_model, &variant.accounts)
+                .await;
         if accounts.is_empty() {
             let blocked = reserve_blocked_names(&state, variant_provider).await;
             if blocked.is_empty() {
@@ -999,7 +1263,7 @@ async fn run_chat_inner(
         if let Some(err) = last_err {
             let http = err.http_status();
             let mut log = base_log(model_id, wants_stream);
-            log.provider = plan.variants.first().map(|(p, _)| p.clone());
+            log.provider = plan.variants.first().map(|v| v.provider.clone());
             finish_chat_log(
                 &state,
                 log,
@@ -1013,7 +1277,7 @@ async fn run_chat_inner(
         }
         let msg = format!("模型 {model_id} 暂不可用：{}", unavailable.join("；"));
         let mut log = base_log(model_id, wants_stream);
-        log.provider = plan.variants.first().map(|(p, _)| p.clone());
+        log.provider = plan.variants.first().map(|v| v.provider.clone());
         finish_chat_log(&state, log, started, "error", 503, None, Some(msg.clone()));
         return json_error(StatusCode::SERVICE_UNAVAILABLE, msg, "no_account");
     };
@@ -1091,6 +1355,16 @@ async fn run_chat_inner(
                 }
             }
             Err(err) => {
+                if is_account_model_denial(&err) {
+                    record_account_model_denial(
+                        &state.account_model_limits,
+                        &stream_result.provider_id,
+                        &stream_result.account_id,
+                        &stream_result.upstream_model,
+                        &err,
+                    )
+                    .await;
+                }
                 mark_failure(&state, &stream_result.account_id, &err);
                 note_model_limit(
                     &state.model_limits,
@@ -1870,6 +2144,20 @@ fn account_json(state: &AppState, account: &Account) -> Value {
         .provider(&account.provider)
         .map(|p| p.name().to_string())
         .unwrap_or_else(|| account.provider.clone());
+    let model_count = {
+        let registry = state.registry.read().unwrap();
+        registry
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.variants.iter().any(|variant| {
+                    variant.provider == account.provider
+                        && (variant.accounts.is_empty()
+                            || variant.accounts.iter().any(|id| id == &account.id))
+                })
+            })
+            .count()
+    };
     json!({
         "id": account.id,
         "provider": account.provider,
@@ -1878,6 +2166,7 @@ fn account_json(state: &AppState, account: &Account) -> Value {
         "credential_hint": account.credential_hint(),
         "region": account.region,
         "base_url": account.base_url,
+        "model_count": model_count,
         "enabled": account.enabled,
         "status": status,
         "cooldown_until": account.cooldown_until,
@@ -2182,7 +2471,9 @@ async fn admin_patch_account(
         // The cached catalog belongs to the previous upstream/realm.
         if old_region != account.region || old_base != account.base_url {
             let provider = account.provider.clone();
+            let account_id = account.id.clone();
             store.data.model_cache.remove(&provider);
+            store.data.account_model_cache.remove(&account_id);
         }
         let _ = store.save();
     }
@@ -2476,6 +2767,10 @@ async fn admin_login_poll(
                 if new_account {
                     // A new account may have a different plan/model catalog.
                     store.data.model_cache.remove(provider.id());
+                } else {
+                    // Re-login may reflect a plan change; refresh this account's
+                    // catalog instead of trusting its old cached list.
+                    store.data.account_model_cache.remove(&id);
                 }
                 if let Err(err) = store.save() {
                     return json_error(
@@ -2767,11 +3062,76 @@ async fn admin_models(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             "authentication_error",
         );
     }
+    let accounts_snapshot: Vec<Account> = {
+        let store = state.store.read().unwrap();
+        store.data.accounts.clone()
+    };
+    let now = gateway_core::now_ms();
+    let denials: HashMap<String, ModelLimit> = {
+        let mut limits = state.account_model_limits.lock().await;
+        limits.retain(|_, limit| limit.until_ms > now);
+        limits.clone()
+    };
+    let account_availability = |variant: &gateway_core::registry::ModelVariant| -> (Vec<Value>, Vec<String>) {
+        let mut ids: Vec<String> = if variant.accounts.is_empty() {
+            accounts_snapshot
+                .iter()
+                .filter(|a| a.provider == variant.provider)
+                .map(|a| a.id.clone())
+                .collect()
+        } else {
+            variant.accounts.clone()
+        };
+        ids.retain(|id| accounts_snapshot.iter().any(|a| &a.id == id));
+        let mut rows = Vec::new();
+        let mut regions: Vec<String> = Vec::new();
+        for id in ids {
+            let Some(account) = accounts_snapshot.iter().find(|a| a.id == id) else {
+                continue;
+            };
+            let denial = denials.get(&account_limit_key(
+                &variant.provider,
+                &account.id,
+                &variant.model.upstream_id,
+            ));
+            if let Some(region) = account.region.as_deref().filter(|r| !r.is_empty()) {
+                if !regions.iter().any(|r| r == region) {
+                    regions.push(region.to_string());
+                }
+            }
+            rows.push(json!({
+                "id": account.id,
+                "name": account.name,
+                "region": account.region,
+                "enabled": account.enabled,
+                "available": account.enabled && denial.is_none(),
+                "denied": denial.is_some(),
+                "denied_reason": denial.map(|limit| limit.reason.clone()),
+            }));
+        }
+        (rows, regions)
+    };
+
     let registry = state.registry.read().unwrap();
     let models: Vec<Value> = registry
         .entries()
         .iter()
         .map(|e| {
+            let variants: Vec<Value> = e
+                .variants
+                .iter()
+                .map(|v| {
+                    let (accounts, regions) = account_availability(v);
+                    json!({
+                        "provider": v.provider.clone(),
+                        "upstream_id": v.model.upstream_id.clone(),
+                        "id": v.model.id.clone(),
+                        "scoped": !v.accounts.is_empty(),
+                        "accounts": accounts,
+                        "regions": regions,
+                    })
+                })
+                .collect();
             json!({
                 "id": e.exposed_id,
                 "provider": e.variants.first().map(|v| v.provider.clone()).unwrap_or_default(),
@@ -2783,11 +3143,7 @@ async fn admin_models(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                 "reasoning": e.reasoning,
                 "vision": e.vision,
                 "merged": e.variants.len() > 1,
-                "variants": e.variants.iter().map(|v| json!({
-                    "provider": v.provider.clone(),
-                    "upstream_id": v.model.upstream_id.clone(),
-                    "id": v.model.id.clone(),
-                })).collect::<Vec<_>>(),
+                "variants": variants,
             })
         })
         .collect();
@@ -3131,6 +3487,7 @@ mod routing_tests {
             stats: Arc::new(StatsStore::load(dir)),
             credits: tokio::sync::Mutex::new(None),
             model_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            account_model_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_pins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -3499,4 +3856,147 @@ mod routing_tests {
             .contains_key(&limit_key("fake", "m")));
         let _ = std::fs::remove_dir_all(dir);
     }
+    struct RegionCatalogProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for RegionCatalogProvider {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn name(&self) -> &'static str {
+            "Region Catalog"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "http://localhost"
+        }
+        fn fallback_models(&self) -> Vec<RemoteModel> {
+            Vec::new()
+        }
+        async fn models(
+            &self,
+            _client: &reqwest::Client,
+            account: &gateway_core::AccountView<'_>,
+        ) -> Result<Vec<RemoteModel>, ProviderError> {
+            if account.region == Some("cn") {
+                Ok(vec![
+                    RemoteModel::simple("kimi-k3.1-pro"),
+                    RemoteModel::simple("glm-5.3"),
+                ])
+            } else {
+                Ok(vec![RemoteModel::simple("glm-5.3")])
+            }
+        }
+        async fn chat(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+            _request: &Value,
+            _upstream_model: &str,
+        ) -> Result<gateway_core::ChatStream, ProviderError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        async fn checkin(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<gateway_core::CheckinOutcome, ProviderError> {
+            Ok(gateway_core::CheckinOutcome {
+                status: "skipped".into(),
+                message: "test".into(),
+                reward: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn per_account_catalogs_drive_model_scope_and_routing() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-scope-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut base = routing_state(&dir);
+        let provider: Arc<dyn Provider> = Arc::new(RegionCatalogProvider);
+        base.providers = vec![provider];
+        let mut cn = Account::new("fake", "CN", "cn-cred");
+        cn.region = Some("cn".into());
+        let cn_id = cn.id.clone();
+        let mut global = Account::new("fake", "Global", "global-cred");
+        global.region = Some("global".into());
+        let global_id = global.id.clone();
+        {
+            let mut store = base.store.write().unwrap();
+            store.data.accounts.push(cn);
+            store.data.accounts.push(global);
+        }
+        let state = Arc::new(base);
+
+        let registry = refresh_registry(&state).await;
+        let (_, kimi) = registry.resolve("Kimi-K3.1-Pro").unwrap();
+        let kimi_scope = kimi[0].accounts.clone();
+        assert_eq!(kimi_scope, vec![cn_id.clone()]);
+        let (_, glm) = registry.resolve("GLM-5.3").unwrap();
+        assert_eq!(glm[0].accounts.len(), 2);
+        assert!(glm[0].accounts.contains(&cn_id));
+        assert!(glm[0].accounts.contains(&global_id));
+
+        // Routing with the model scope only considers the CN account.
+        let candidates =
+            ordered_candidates_for(&state, "fake", "kimi-k3.1-pro", &kimi_scope).await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, cn_id);
+
+        // A runtime plan gate is remembered per account + model.
+        record_account_model_denial(
+            &state.account_model_limits,
+            "fake",
+            &cn_id,
+            "kimi-k3.1-pro",
+            &ProviderError::BadRequest("该模型当前不可用或需要订阅".into()),
+        )
+        .await;
+        let candidates =
+            ordered_candidates_for(&state, "fake", "kimi-k3.1-pro", &[cn_id]).await;
+        assert!(candidates.is_empty());
+        // Same account can still serve another model.
+        let candidates =
+            ordered_candidates_for(&state, "fake", "glm-5.3", &[global_id]).await;
+        assert_eq!(candidates.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plan_gate_records_account_model_denial() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-account-denial-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut base = routing_state(&dir);
+        let provider: Arc<dyn Provider> = Arc::new(FakeProvider);
+        base.providers = vec![provider.clone()];
+        let state = Arc::new(base);
+        let plan = Account::new("fake", "plan", "plan");
+        let plan_id = plan.id.clone();
+        let good = Account::new("fake", "good", "good");
+        let result = open_stream(
+            &state,
+            provider,
+            vec![plan, good],
+            &serde_json::json!({}),
+            "m",
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(state
+            .account_model_limits
+            .lock()
+            .await
+            .contains_key(&account_limit_key("fake", &plan_id, "m")));
+        assert!(state.model_limits.lock().await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }
