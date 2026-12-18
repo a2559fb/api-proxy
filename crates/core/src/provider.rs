@@ -140,6 +140,15 @@ pub enum LoginPoll {
     Failed { message: String },
 }
 
+/// Fresh credentials produced by an OAuth refresh exchange.
+#[derive(Debug, Clone, Default)]
+pub struct RefreshedCredential {
+    pub credential: String,
+    pub refresh_token: Option<String>,
+    /// Credential expiry in epoch milliseconds.
+    pub expires_at: Option<i64>,
+}
+
 /// Credentials produced by a successful interactive login.
 #[derive(Debug, Clone, Default)]
 pub struct LoginAccount {
@@ -236,6 +245,22 @@ pub trait Provider: Send + Sync {
     }
 
     async fn cancel_login(&self, _flow_id: &str) {}
+
+    /// Whether the stored credential is due for proactive OAuth renewal.
+    /// Providers without refresh support keep the default `false`.
+    fn credential_needs_refresh(&self, _account: &AccountView<'_>) -> bool {
+        false
+    }
+
+    /// Exchange the account's refresh token for fresh credentials.
+    /// `Ok(None)` means the provider/account has no refresh token to use.
+    async fn refresh_credential(
+        &self,
+        _client: &reqwest::Client,
+        _account: &AccountView<'_>,
+    ) -> Result<Option<RefreshedCredential>, ProviderError> {
+        Ok(None)
+    }
 
     async fn models(
         &self,

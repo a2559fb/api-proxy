@@ -239,8 +239,10 @@ async fn serve(cli: Cli, port_override: Option<u16>) -> Result<()> {
         model_limits: Arc::new(tokio::sync::Mutex::new(Default::default())),
         account_model_limits: Arc::new(tokio::sync::Mutex::new(Default::default())),
         session_pins: Arc::new(tokio::sync::Mutex::new(Default::default())),
+        refresh_locks: tokio::sync::Mutex::new(Default::default()),
     });
 
+    server::refresh_expiring_accounts(&state).await;
     let registry = server::refresh_registry(&state).await;
     *state.registry.write().unwrap() = registry;
     server::spawn_scheduler(state.clone());

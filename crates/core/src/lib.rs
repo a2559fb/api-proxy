@@ -13,7 +13,7 @@ pub mod store;
 
 pub use provider::{
     account_view, AccountView, Balance, ChatDelta, ChatStream, CheckinOutcome, LoginAccount,
-    LoginPoll, LoginStart, Provider, ProviderError, RemoteModel,
+    LoginPoll, LoginStart, Provider, ProviderError, RefreshedCredential, RemoteModel,
 };
 pub use registry::{
     AccountCatalog, ModelEntry, ModelRegistry, ProviderContribution, ProviderModelStatus,

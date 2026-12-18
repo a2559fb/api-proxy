@@ -8,6 +8,7 @@
 - `POST /v1/responses`：兼容 OpenAI Responses 协议（Codex CLI / Responses SDK），支持 `input` / `instructions`、function / custom tools、`reasoning`、`max_output_tokens`、非流式响应与 Responses SSE 事件流
 - `GET /v1/models`：自动合并所有提供商/账号的上游模型
 - 多账号池：轮询、失败自动切号、凭证失效自动停用、429 冷却、额度耗尽冷却；账号被自动停用后测试成功会自动恢复
+- 凭证自动续期：WorkBuddy / CodeBuddy、Qoder OAuth 账号在 access token 到期前自动用 refresh token 续期（新凭证写回 `data.json`），请求返回 401/403 时也会立即续期并重试一次
 - 账号保留积分：每个账号可设保留积分数，余额小于等于该值的账号不再接受新请求（Console「账号」或 `apip accounts reserve` 设置）
 - 智能选路：积分余额优先、模型时段限额过滤、会话粘性（同一会话优先同一提供商/模型）
 - 浏览器授权登录：生成授权链接、用户打开授权、网关自动轮询并添加账号（WorkBuddy / CodeBuddy、Qoder）
@@ -254,7 +255,8 @@ client → /v1/chat/completions
 - WorkBuddy 签到按账号区域调用：国内走账号计费域的 `/v2/billing/meter/*`，国际账号走账号自身的 `codebuddy.ai` / `workbuddy.ai` 计费域；国际账号先查询签到活动状态，活动未开启时显示跳过，避免把跨域 401 误报为凭证无效；仅 OAuth 登录账号可签，`ck_` Key 会显示跳过
 - 周期性福利仅覆盖已确认会重置的项目（每日签到、连登兑换、抽奖次数、旅行到达礼物）；成长任务奖励、企业版福利、礼包/补偿、盲盒、补签卡与限时活动不在自动领取范围
 - Qoder 签到依赖官方活动接口；无活动时返回“暂无可签到活动”
-- OAuth 的 refresh token 会保存，但自动续期尚未接入，凭证过期后需重新授权
+- WorkBuddy / CodeBuddy OAuth 会自动续期：后台每小时检查一次，距 access token 到期不足 7 天时调用 `/v2/plugin/auth/token/refresh` 轮换 access token 与 refresh token；请求遇到 401/403 也会立即续期并重试一次。若服务长期未运行导致 refresh token 也过期（约 29 天），仍需重新授权
+- Qoder OAuth 设备令牌同样自动续期：后台每小时检查一次，距 access token 到期不足 7 天时调用 `{OpenAPI}/api/v1/deviceToken/refresh` 轮换 `dt-` / `drt-`（PAT 任务令牌走 `/api/v1/jobToken/refresh`）；上游每次刷新都会轮换 refresh token。若 refresh token 也过期，仍需重新授权
 - 请求日志仅记录元数据（不含提示词/回复正文）；默认 10 条，展开后每页 50 条
 - Qoder 自定义 Base URL 同时用于 OAuth/签到 OpenAPI；一般建议留空
 - 上游非流式请求也不做本地模型参数校验，错误按上游状态码回传

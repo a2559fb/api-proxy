@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine;
 use futures::StreamExt;
-use gateway_core::provider::{LoginAccount, LoginPoll, LoginStart, Provider, ProviderError};
+use gateway_core::provider::{
+    LoginAccount, LoginPoll, LoginStart, Provider, ProviderError, RefreshedCredential,
+};
 use gateway_core::{AccountView, Balance, ChatDelta, ChatStream, CheckinOutcome, RemoteModel};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -27,6 +29,10 @@ const MODEL_LIST_PATH: &str = "/api/v2/model/list";
 const JOB_TOKEN_PATH: &str = "/api/v3/user/jobToken";
 const USER_STATUS_PATH: &str = "/api/v3/user/status";
 const OPENAPI_USER_AGENT: &str = "qoder/1.1.32";
+const DEVICE_REFRESH_PATH: &str = "/api/v1/deviceToken/refresh";
+const JOB_REFRESH_PATH: &str = "/api/v1/jobToken/refresh";
+const REFRESH_LEAD_MS: i64 = 7 * 24 * 3600 * 1000;
+const DEFAULT_TOKEN_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 
 const FALLBACK_MODELS: &[(&str, &str)] = &[
     ("Qwen3.8-Max", "qmodel_38max"),
@@ -187,25 +193,144 @@ fn make_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
+fn timestamp_ms(value: &Value) -> Option<i64> {
+    if let Some(text) = value.as_str() {
+        let text = text.trim();
+        if let Ok(parsed) = text.parse::<f64>() {
+            return norm_timestamp_ms(parsed);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
+            return Some(dt.timestamp_millis());
+        }
+        return None;
+    }
+    value.as_f64().and_then(norm_timestamp_ms)
+}
+
+fn norm_timestamp_ms(value: f64) -> Option<i64> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    // Epoch milliseconds (current ~1.7e12) vs seconds (~1.7e9).
+    if value < 100_000_000_000.0 {
+        Some((value * 1000.0) as i64)
+    } else {
+        Some(value as i64)
+    }
+}
+
+/// Qoder's `expires_in` has been observed as milliseconds on the device
+/// endpoint (`≈2.59e9` for 30 days) while some clients send seconds. Pick a
+/// safe unit, and prefer absolute `expires_at` whenever it is present.
+fn duration_ms(value: &Value) -> Option<i64> {
+    let n = qnum(value)?;
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    if n >= 10_000_000.0 {
+        Some(n as i64)
+    } else {
+        Some((n * 1000.0) as i64)
+    }
+}
+
 fn device_expiry_ms(value: &Value) -> i64 {
-    if let Some(ms) = value.get("expires_in").and_then(Value::as_i64) {
-        if ms > 0 {
-            return gateway_core::now_ms() + ms;
-        }
+    ["expires_at", "expiresAt", "expire_time", "expireTime"]
+        .iter()
+        .find_map(|k| field(value, k).and_then(timestamp_ms))
+        .or_else(|| {
+            ["expires_in", "expiresIn"]
+                .iter()
+                .find_map(|k| field(value, k).and_then(duration_ms))
+                .map(|ms| gateway_core::now_ms() + ms)
+        })
+        .unwrap_or_else(|| gateway_core::now_ms() + DEFAULT_TOKEN_TTL_MS)
+}
+
+fn refresh_path(refresh_token: &str) -> &'static str {
+    if refresh_token.starts_with("jrt-") {
+        JOB_REFRESH_PATH
+    } else {
+        DEVICE_REFRESH_PATH
     }
-    if let Some(at) = value.get("expires_at") {
-        if let Some(ms) = at.as_i64() {
-            if ms > 0 {
-                return ms;
-            }
-        }
-        if let Some(text) = at.as_str() {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
-                return dt.timestamp_millis();
-            }
-        }
+}
+
+fn parse_refresh_response(
+    value: &Value,
+    old_refresh: &str,
+    now: i64,
+) -> Result<RefreshedCredential, String> {
+    let credential = ["device_token", "deviceToken", "token", "access_token", "accessToken"]
+        .iter()
+        .find_map(|k| {
+            field(value, k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| "续期响应缺少访问令牌".to_string())?
+        .to_string();
+    let refresh_token = ["refresh_token", "refreshToken"]
+        .iter()
+        .find_map(|k| {
+            field(value, k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+        .or_else(|| {
+            let old = old_refresh.trim();
+            (!old.is_empty()).then(|| old.to_string())
+        });
+    let expires_at = ["expires_at", "expiresAt", "expire_time", "expireTime"]
+        .iter()
+        .find_map(|k| field(value, k).and_then(timestamp_ms))
+        .or_else(|| {
+            ["expires_in", "expiresIn"]
+                .iter()
+                .find_map(|k| field(value, k).and_then(duration_ms))
+                .map(|ms| now + ms)
+        })
+        .unwrap_or(now + DEFAULT_TOKEN_TTL_MS);
+    Ok(RefreshedCredential {
+        credential,
+        refresh_token,
+        expires_at: Some(expires_at),
+    })
+}
+
+fn refresh_failure(status: u16, text: &str) -> ProviderError {
+    let msg = format!(
+        "HTTP {status}: {}",
+        text.chars().take(300).collect::<String>()
+    );
+    match status {
+        429 => ProviderError::RateLimited {
+            message: format!("刷新令牌限流: {msg}"),
+            retry_after_ms: 60_000,
+        },
+        400 | 401 | 403 => ProviderError::Auth(format!(
+            "刷新令牌已失效或与所选站点不符（需重新授权）: {msg}"
+        )),
+        _ => ProviderError::Unavailable(format!("刷新令牌续期失败: {msg}")),
     }
-    gateway_core::now_ms() + 30 * 24 * 3600 * 1000
+}
+
+fn refresh_body_failure(text: &str, detail: &str) -> ProviderError {
+    let lowered = text.to_ascii_lowercase();
+    let code = error_code(text);
+    let dead = matches!(code.as_str(), "105" | "401" | "403")
+        || lowered.contains("expired")
+        || lowered.contains("invalid")
+        || lowered.contains("login")
+        || lowered.contains("unauthorized");
+    let msg = format!("{detail}: {}", text.chars().take(300).collect::<String>());
+    if dead {
+        ProviderError::Auth(format!("刷新令牌已失效（需重新授权）: {msg}"))
+    } else {
+        ProviderError::Unavailable(format!("刷新令牌续期失败: {msg}"))
+    }
 }
 
 fn login_user_agent() -> &'static str {
@@ -823,6 +948,63 @@ impl Provider for QoderProvider {
 
     async fn cancel_login(&self, flow_id: &str) {
         self.logins.lock().unwrap().remove(flow_id);
+    }
+
+    fn credential_needs_refresh(&self, account: &AccountView<'_>) -> bool {
+        if account
+            .refresh_token
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return false;
+        }
+        let Some(expires_at) = account.expires_at.filter(|t| *t > 0) else {
+            return false;
+        };
+        expires_at - gateway_core::now_ms() <= REFRESH_LEAD_MS
+    }
+
+    async fn refresh_credential(
+        &self,
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+    ) -> Result<Option<RefreshedCredential>, ProviderError> {
+        let refresh_token = account.refresh_token.map(str::trim).unwrap_or("");
+        if refresh_token.is_empty() {
+            return Ok(None);
+        }
+        // PAT-derived job tokens (`jrt-`) and browser device tokens (`drt-`)
+        // use separate endpoints and are not interchangeable.
+        let path = refresh_path(refresh_token);
+        let base = openapi_for(account);
+        let machine_id = crypto::machine_identity(account.id).0;
+        let body = if path == JOB_REFRESH_PATH {
+            json!({ "refresh_token": refresh_token })
+        } else {
+            json!({ "refresh_token": refresh_token, "machine_id": machine_id })
+        };
+        let resp = client
+            .post(format!("{base}{path}"))
+            .timeout(std::time::Duration::from_secs(20))
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", login_user_agent())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Unavailable(format!("刷新令牌请求失败: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if status >= 400 {
+            return Err(refresh_failure(status, &text));
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| ProviderError::Unavailable(format!("刷新令牌响应解析失败: {e}")))?;
+        match parse_refresh_response(&value, refresh_token, gateway_core::now_ms()) {
+            Ok(creds) => Ok(Some(creds)),
+            Err(detail) => Err(refresh_body_failure(&text, &detail)),
+        }
     }
 
     fn fallback_models(&self) -> Vec<RemoteModel> {
@@ -1791,5 +1973,162 @@ mod tests {
         let models = parse_catalog(&v);
         let names: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(names, vec!["Model A", "Model B", "Model C"]);
+    }
+
+    #[test]
+    fn qoder_refresh_due_and_response_parsing() {
+        let now = gateway_core::now_ms();
+        let provider = QoderProvider::new();
+        let mut account = AccountView {
+            id: "a",
+            name: "q",
+            credential: "dt-old",
+            region: Some("cn"),
+            base_url: None,
+            refresh_token: Some("drt-old"),
+            expires_at: Some(now + 24 * 3600 * 1000),
+        };
+        assert!(provider.credential_needs_refresh(&account));
+        account.expires_at = Some(now + 20 * 24 * 3600 * 1000);
+        assert!(!provider.credential_needs_refresh(&account));
+        account.expires_at = None;
+        assert!(!provider.credential_needs_refresh(&account));
+        account.expires_at = Some(now - 1);
+        account.refresh_token = None;
+        assert!(!provider.credential_needs_refresh(&account));
+
+        // Device refresh response: flat shape, absolute expiry, rotated token.
+        let flat = json!({
+            "token": "dt-new",
+            "refresh_token": "drt-new",
+            "expires_at": "2030-01-01T00:00:00Z"
+        });
+        let creds = parse_refresh_response(&flat, "drt-old", now).unwrap();
+        assert_eq!(creds.credential, "dt-new");
+        assert_eq!(creds.refresh_token.as_deref(), Some("drt-new"));
+        assert_eq!(
+            creds.expires_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+
+        // Data-wrapped shape with expires_in in milliseconds (~30 days).
+        let wrapped = json!({
+            "code": 0,
+            "data": {
+                "device_token": "dt-2",
+                "refresh_token": "drt-2",
+                "expires_in": 2591999994i64
+            }
+        });
+        let creds = parse_refresh_response(&wrapped, "drt-old", now).unwrap();
+        assert_eq!(creds.credential, "dt-2");
+        assert_eq!(creds.expires_at, Some(now + 2591999994));
+
+        // Seconds-based expires_in and numeric seconds timestamp are normalized.
+        let seconds = json!({"token": "dt-3", "expires_in": 2592000});
+        let creds = parse_refresh_response(&seconds, "drt-old", now).unwrap();
+        assert_eq!(creds.expires_at, Some(now + 2_592_000 * 1000));
+        assert_eq!(creds.refresh_token.as_deref(), Some("drt-old"));
+
+        let numeric = json!({"token": "dt-4", "expires_at": 1_700_000_000i64});
+        let creds = parse_refresh_response(&numeric, "drt-old", now).unwrap();
+        assert_eq!(creds.expires_at, Some(1_700_000_000_000));
+
+        assert!(parse_refresh_response(&json!({"code": 105, "message": "Login expired"}), "drt-old", now).is_err());
+        assert!(matches!(
+            refresh_body_failure(r#"{"code":105,"message":"Login expired"}"#, "missing"),
+            ProviderError::Auth(_)
+        ));
+        assert_eq!(refresh_path("drt-x"), "/api/v1/deviceToken/refresh");
+        assert_eq!(refresh_path("jrt-x"), "/api/v1/jobToken/refresh");
+    }
+
+    #[tokio::test]
+    async fn qoder_refresh_posts_openapi_request() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new((String::new(), String::new())));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let split = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| i + 4)
+                .unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body_bytes = buf[split..].to_vec();
+            while body_bytes.len() < content_length {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&chunk[..n]);
+            }
+            *server_seen.lock().unwrap() =
+                (head, String::from_utf8_lossy(&body_bytes).to_string());
+            let body = r#"{"device_token":"dt-new","refresh_token":"drt-new","expires_in":2591999994}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let account = AccountView {
+            id: "a",
+            name: "q",
+            credential: "dt-old",
+            region: Some("cn"),
+            base_url: Some(&base),
+            refresh_token: Some("drt-old"),
+            expires_at: None,
+        };
+        let provider = QoderProvider::new();
+        let creds = provider
+            .refresh_credential(&reqwest::Client::new(), &account)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(creds.credential, "dt-new");
+        assert_eq!(creds.refresh_token.as_deref(), Some("drt-new"));
+        assert!(creds.expires_at.unwrap() > gateway_core::now_ms() + 20 * 24 * 3600 * 1000);
+        let seen = seen.lock().unwrap();
+        assert!(seen.0.starts_with("post /api/v1/devicetoken/refresh"));
+        assert!(seen.0.contains("content-type: application/json"));
+        let body: Value = serde_json::from_str(&seen.1).unwrap();
+        assert_eq!(body["refresh_token"], "drt-old");
+        assert!(body["machine_id"].as_str().unwrap_or("").len() >= 32);
     }
 }

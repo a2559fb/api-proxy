@@ -74,6 +74,9 @@ pub struct AppState {
     /// model its CN sibling can), keyed by provider + account + model.
     pub account_model_limits: ModelLimits,
     pub session_pins: SessionPins,
+    /// Per-account async locks so concurrent requests never rotate the same
+    /// OAuth refresh token twice.
+    pub refresh_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AppState {
@@ -248,11 +251,41 @@ pub async fn refresh_registry(state: &AppState) -> ModelRegistry {
         };
 
         let fetched = join_all(accounts.iter().map(|account| {
-            let view = account.as_view();
+            let mut view = account.clone();
             let client = &state.client;
             let id = account.id.clone();
             let name = account.name.clone();
-            async move { (id, name, provider.models(client, &view).await) }
+            let provider = provider.clone();
+            let state_ref = state;
+            async move {
+                if let Some(current) = prepare_account(state_ref, &provider, &id).await {
+                    view = owned_view_for(state_ref, &current);
+                }
+                let failed_credential = view.credential.clone();
+                let mut result = provider.models(client, &view.as_view()).await;
+                if let Err(original) = result {
+                    if matches!(&original, ProviderError::Auth(_)) {
+                        result = match refresh_after_auth(
+                            state_ref,
+                            &provider,
+                            &id,
+                            &failed_credential,
+                        )
+                        .await
+                        {
+                            Ok(Some(updated)) => {
+                                view = owned_view_for(state_ref, &updated);
+                                provider.models(client, &view.as_view()).await
+                            }
+                            Ok(None) => Err(original),
+                            Err(err) => Err(merge_refresh_error(original, err)),
+                        };
+                    } else {
+                        result = Err(original);
+                    }
+                }
+                (id, name, result)
+            }
         }))
         .await;
 
@@ -535,6 +568,173 @@ async fn ordered_candidates(state: &AppState, provider: &str) -> Vec<Account> {
     ordered_candidates_for(state, provider, "", &[]).await
 }
 
+fn owned_view_for(state: &AppState, account: &Account) -> OwnedView {
+    let store = state.store.read().unwrap();
+    view_owned(account_view(&store, account))
+}
+
+/// Refresh one account's credential when due (or after an auth failure).
+///
+/// `stale_credential` is `None` for proactive renewal and `Some(credential)`
+/// for reactive renewal after an upstream 401/403. Returns `Ok(Some(account))`
+/// when a new credential was saved (or another task/login already replaced the
+/// stale one), and `Ok(None)` when renewal is unsupported or unnecessary.
+async fn refresh_account(
+    state: &AppState,
+    provider: &Arc<dyn Provider>,
+    account_id: &str,
+    stale_credential: Option<&str>,
+) -> Result<Option<Account>, ProviderError> {
+    let lock = {
+        let mut locks = state.refresh_locks.lock().await;
+        locks
+            .entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = lock.lock().await;
+
+    let (account, view) = {
+        let store = state.store.read().unwrap();
+        let Some(account) = store.account(account_id).cloned() else {
+            return Ok(None);
+        };
+        let view = view_owned(account_view(&store, &account));
+        (account, view)
+    };
+    let should_refresh = match stale_credential {
+        Some(stale) => {
+            if account.credential != stale {
+                // A concurrent request or re-login already replaced it.
+                return Ok(Some(account));
+            }
+            true
+        }
+        None => provider.credential_needs_refresh(&view.as_view()),
+    };
+    if !should_refresh {
+        return Ok(None);
+    }
+    if account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(refreshed) = provider
+        .refresh_credential(&state.client, &view.as_view())
+        .await?
+    else {
+        return Ok(None);
+    };
+    if refreshed.credential.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let mut store = state.store.write().unwrap();
+    let current_snapshot = store.account(account_id).cloned();
+    let Some(current_snapshot) = current_snapshot else {
+        return Ok(None);
+    };
+    if current_snapshot.credential != account.credential {
+        return Ok(Some(current_snapshot));
+    }
+    let updated = {
+        let Some(current) = store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+        else {
+            return Ok(None);
+        };
+        current.credential = refreshed.credential.trim().to_string();
+        if let Some(refresh_token) = refreshed
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            current.refresh_token = Some(refresh_token.to_string());
+        }
+        current.expires_at = refreshed.expires_at;
+        current.clone()
+    };
+    if let Err(err) = store.save() {
+        tracing::warn!(provider = provider.id(), account_id, error = %err, "failed to save refreshed credential");
+    }
+    drop(store);
+    tracing::info!(
+        provider = provider.id(),
+        account = %updated.name,
+        expires_at = ?updated.expires_at,
+        "OAuth 凭证已自动续期"
+    );
+    Ok(Some(updated))
+}
+
+async fn prepare_account(
+    state: &AppState,
+    provider: &Arc<dyn Provider>,
+    account_id: &str,
+) -> Option<Account> {
+    match refresh_account(state, provider, account_id, None).await {
+        Ok(_) => state
+            .store
+            .read()
+            .unwrap()
+            .account(account_id)
+            .cloned(),
+        Err(err) => {
+            // Early renewal failure must not break a still-valid access token;
+            // the real request (or the next scheduler pass) will retry.
+            tracing::warn!(
+                provider = provider.id(),
+                account_id,
+                error = %err,
+                "OAuth 凭证预续期失败，继续使用当前凭证"
+            );
+            state
+                .store
+                .read()
+                .unwrap()
+                .account(account_id)
+                .cloned()
+        }
+    }
+}
+
+async fn refresh_after_auth(
+    state: &AppState,
+    provider: &Arc<dyn Provider>,
+    account_id: &str,
+    failed_credential: &str,
+) -> Result<Option<Account>, ProviderError> {
+    match refresh_account(state, provider, account_id, Some(failed_credential)).await {
+        Ok(account) => Ok(account),
+        Err(err) => {
+            tracing::warn!(
+                provider = provider.id(),
+                account_id,
+                error = %err,
+                "OAuth 凭证鉴权失败后续期失败"
+            );
+            Err(err)
+        }
+    }
+}
+
+fn merge_refresh_error(original: ProviderError, refresh: ProviderError) -> ProviderError {
+    if matches!(refresh, ProviderError::Auth(_)) {
+        refresh
+    } else {
+        original
+    }
+}
+
 fn mark_failure(state: &AppState, account_id: &str, err: &ProviderError) {
     let mut store = state.store.write().unwrap();
     store.record_failure(account_id, &err.to_string(), err.cooldown_ms());
@@ -550,6 +750,35 @@ fn mark_success(state: &AppState, account_id: &str) {
         if was_auto_disabled {
             let _ = store.save();
         }
+    }
+}
+
+enum ChatOpen {
+    First(gateway_core::ChatStream),
+    Empty(gateway_core::ChatStream),
+}
+
+/// Open a provider stream and read its first event before committing it.
+/// Qoder and WorkBuddy can accept the HTTP request and then report
+/// quota/auth failures in the first SSE envelope; without this the gateway
+/// would emit a 200 stream instead of failing over (or refreshing).
+async fn open_chat_once(
+    provider: &Arc<dyn Provider>,
+    client: &reqwest::Client,
+    view: &AccountView<'_>,
+    request: &Value,
+    upstream_model: &str,
+) -> Result<ChatOpen, ProviderError> {
+    let mut stream = provider
+        .chat(client, view, request, upstream_model)
+        .await?;
+    match stream.next().await {
+        Some(Err(err)) => Err(err),
+        Some(Ok(first)) => {
+            let stream = Box::pin(futures::stream::iter([Ok(first)]).chain(stream));
+            Ok(ChatOpen::First(stream))
+        }
+        None => Ok(ChatOpen::Empty(stream)),
     }
 }
 
@@ -582,67 +811,55 @@ async fn open_stream(
         accounts.len() >= enabled
     };
     for account in accounts {
-        let view = {
+        let mut view = {
             let store = state.store.read().unwrap();
             view_owned(account_view(&store, &account))
         };
-        match provider
-            .chat(&state.client, &view.as_view(), request, upstream_model)
-            .await
-        {
-            Ok(mut stream) => {
-                // Read the first event before committing the response. Qoder
-                // and WorkBuddy can accept the HTTP request and then report
-                // quota/auth failures in the first SSE envelope; without this
-                // the gateway would emit a 200 stream instead of failing over.
-                match stream.next().await {
-                    Some(Err(err)) => {
-                        tracing::warn!(
-                            provider = provider.id(),
-                            account = %account.name,
-                            error = %err,
-                            "stream rejected before first chunk"
-                        );
-                        match limit_from_error(&err) {
-                            Some((duration, reason)) => limit_hint = Some((duration, reason)),
-                            None => all_limited = false,
-                        }
-                        if is_account_model_denial(&err) {
-                            record_account_model_denial(
-                                &state.account_model_limits,
-                                provider.id(),
-                                &account.id,
-                                upstream_model,
-                                &err,
-                            )
-                            .await;
-                        }
-                        mark_failure(state, &account.id, &err);
-                        last_err = err;
-                        continue;
+        if let Some(current) = prepare_account(state, &provider, &account.id).await {
+            view = owned_view_for(state, &current);
+        }
+        let failed_credential = view.credential.clone();
+        let mut opened =
+            open_chat_once(&provider, &state.client, &view.as_view(), request, upstream_model)
+                .await;
+        if let Err(original) = opened {
+            if matches!(&original, ProviderError::Auth(_)) {
+                opened = match refresh_after_auth(
+                    state,
+                    &provider,
+                    &account.id,
+                    &failed_credential,
+                )
+                .await
+                {
+                    Ok(Some(updated)) => {
+                        view = owned_view_for(state, &updated);
+                        open_chat_once(
+                            &provider,
+                            &state.client,
+                            &view.as_view(),
+                            request,
+                            upstream_model,
+                        )
+                        .await
                     }
-                    Some(Ok(first)) => {
-                        mark_success(state, &account.id);
-                        let stream = Box::pin(futures::stream::iter([Ok(first)]).chain(stream));
-                        return Ok(ChatStreamResult {
-                            stream,
-                            account_id: account.id.clone(),
-                            account_name: account.name.clone(),
-                            provider_id: provider.id().to_string(),
-                            upstream_model: upstream_model.to_string(),
-                        });
-                    }
-                    None => {
-                        mark_success(state, &account.id);
-                        return Ok(ChatStreamResult {
-                            stream,
-                            account_id: account.id.clone(),
-                            account_name: account.name.clone(),
-                            provider_id: provider.id().to_string(),
-                            upstream_model: upstream_model.to_string(),
-                        });
-                    }
-                }
+                    Ok(None) => Err(original),
+                    Err(err) => Err(merge_refresh_error(original, err)),
+                };
+            } else {
+                opened = Err(original);
+            }
+        }
+        match opened {
+            Ok(ChatOpen::First(stream)) | Ok(ChatOpen::Empty(stream)) => {
+                mark_success(state, &account.id);
+                return Ok(ChatStreamResult {
+                    stream,
+                    account_id: account.id.clone(),
+                    account_name: account.name.clone(),
+                    provider_id: provider.id().to_string(),
+                    upstream_model: upstream_model.to_string(),
+                });
             }
             Err(err) => {
                 tracing::warn!(provider = provider.id(), account = %account.name, error = %err, "chat open failed");
@@ -2300,10 +2517,36 @@ async fn fetch_credits(state: &Arc<AppState>) -> CreditSnapshot {
             })
             .collect()
     };
-    let tasks = accounts.into_iter().map(|(account, view, provider)| {
+    let tasks = accounts.into_iter().map(|(account, mut view, provider)| {
         let client = state.client.clone();
+        let state = state.clone();
         async move {
-            let result = provider.balance(&client, &view.as_view()).await;
+            if let Some(current) = prepare_account(&state, &provider, &account.id).await {
+                view = owned_view_for(&state, &current);
+            }
+            let failed_credential = view.credential.clone();
+            let mut result = provider.balance(&client, &view.as_view()).await;
+            if let Err(original) = result {
+                if matches!(&original, ProviderError::Auth(_)) {
+                    result = match refresh_after_auth(
+                        &state,
+                        &provider,
+                        &account.id,
+                        &failed_credential,
+                    )
+                    .await
+                    {
+                        Ok(Some(updated)) => {
+                            view = owned_view_for(&state, &updated);
+                            provider.balance(&client, &view.as_view()).await
+                        }
+                        Ok(None) => Err(original),
+                        Err(err) => Err(merge_refresh_error(original, err)),
+                    };
+                } else {
+                    result = Err(original);
+                }
+            }
             let (credits, unit, monthly, total, error) = match result {
                 Ok(Some(balance)) => (
                     Some(balance.amount),
@@ -2517,7 +2760,7 @@ async fn admin_test_account(
             "authentication_error",
         );
     }
-    let (provider, view, account) = {
+    let (provider, mut view, account) = {
         let store = state.store.read().unwrap();
         let Some(account) = store.account(&id).cloned() else {
             return json_error(StatusCode::NOT_FOUND, "账号不存在", "not_found");
@@ -2532,7 +2775,33 @@ async fn admin_test_account(
         let view = view_owned(account_view(&store, &account));
         (provider, view, account)
     };
-    match provider.validate(&state.client, &view.as_view()).await {
+    if let Some(current) = prepare_account(&state, &provider, &account.id).await {
+        view = owned_view_for(&state, &current);
+    }
+    let failed_credential = view.credential.clone();
+    let mut result = provider.validate(&state.client, &view.as_view()).await;
+    if let Err(original) = result {
+        if matches!(&original, ProviderError::Auth(_)) {
+            result = match refresh_after_auth(
+                &state,
+                &provider,
+                &account.id,
+                &failed_credential,
+            )
+            .await
+            {
+                Ok(Some(updated)) => {
+                    view = owned_view_for(&state, &updated);
+                    provider.validate(&state.client, &view.as_view()).await
+                }
+                Ok(None) => Err(original),
+                Err(err) => Err(merge_refresh_error(original, err)),
+            };
+        } else {
+            result = Err(original);
+        }
+    }
+    match result {
         Ok(message) => {
             mark_success(&state, &account.id);
             Json(json!({"ok": true, "message": message})).into_response()
@@ -2547,6 +2816,7 @@ async fn admin_test_account(
 
 /// Owned copy of an [`AccountView`], needed when the store lock is released
 /// before an await.
+#[derive(Clone)]
 struct OwnedView {
     id: String,
     name: String,
@@ -2902,11 +3172,36 @@ async fn run_checkin(
         let Some(provider) = state.provider(&account.provider) else {
             continue;
         };
-        let view = {
+        let mut view = {
             let store = state.store.read().unwrap();
             view_owned(account_view(&store, &account))
         };
-        let outcome = provider.checkin(&state.client, &view.as_view()).await;
+        if let Some(current) = prepare_account(state, &provider, &account.id).await {
+            view = owned_view_for(state, &current);
+        }
+        let failed_credential = view.credential.clone();
+        let mut outcome = provider.checkin(&state.client, &view.as_view()).await;
+        if let Err(original) = outcome {
+            if matches!(&original, ProviderError::Auth(_)) {
+                outcome = match refresh_after_auth(
+                    state,
+                    &provider,
+                    &account.id,
+                    &failed_credential,
+                )
+                .await
+                {
+                    Ok(Some(updated)) => {
+                        view = owned_view_for(state, &updated);
+                        provider.checkin(&state.client, &view.as_view()).await
+                    }
+                    Ok(None) => Err(original),
+                    Err(err) => Err(merge_refresh_error(original, err)),
+                };
+            } else {
+                outcome = Err(original);
+            }
+        }
         match outcome {
             Ok(outcome) => {
                 let record = CheckinRecord {
@@ -3246,6 +3541,31 @@ fn valid_hhmm(value: &str) -> bool {
 // Background scheduler
 // ---------------------------------------------------------------------------
 
+/// Proactively renew OAuth credentials that are near expiry, even when no
+/// client traffic is hitting the account.
+pub async fn refresh_expiring_accounts(state: &AppState) {
+    let accounts: Vec<(String, Arc<dyn Provider>)> = {
+        let store = state.store.read().unwrap();
+        store
+            .data
+            .accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .filter_map(|a| Some((a.id.clone(), state.provider(&a.provider)?)))
+            .collect()
+    };
+    for (account_id, provider) in accounts {
+        if let Err(err) = refresh_account(state, &provider, &account_id, None).await {
+            tracing::warn!(
+                provider = provider.id(),
+                account_id,
+                error = %err,
+                "OAuth 凭证自动续期失败"
+            );
+        }
+    }
+}
+
 pub fn spawn_scheduler(state: Arc<AppState>) {
     // Prime balances shortly after startup so routing can use them.
     {
@@ -3258,6 +3578,7 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut last_model_refresh = 0i64;
         let mut last_credit_refresh = gateway_core::now_ms();
+        let mut last_token_refresh = gateway_core::now_ms();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let now = chrono::Local::now();
@@ -3286,6 +3607,10 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
                     store.data.last_auto_checkin = Some(gateway_core::today_local());
                     let _ = store.save();
                 }
+            }
+            if gateway_core::now_ms() - last_token_refresh > 3_600_000 {
+                last_token_refresh = gateway_core::now_ms();
+                refresh_expiring_accounts(&state).await;
             }
             if gateway_core::now_ms() - last_model_refresh > 3_600_000 {
                 last_model_refresh = gateway_core::now_ms();
@@ -3489,6 +3814,7 @@ mod routing_tests {
             model_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             account_model_limits: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             session_pins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            refresh_locks: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -3996,6 +4322,176 @@ mod routing_tests {
             .await
             .contains_key(&account_limit_key("fake", &plan_id, "m")));
         assert!(state.model_limits.lock().await.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Default)]
+    struct RefreshProvider {
+        refreshes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RefreshProvider {
+        fn calls(&self) -> usize {
+            self.refreshes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for RefreshProvider {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn name(&self) -> &'static str {
+            "Fake"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "http://localhost"
+        }
+        fn fallback_models(&self) -> Vec<RemoteModel> {
+            Vec::new()
+        }
+        fn credential_needs_refresh(&self, account: &gateway_core::AccountView<'_>) -> bool {
+            account.credential == "due"
+        }
+        async fn refresh_credential(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<Option<gateway_core::RefreshedCredential>, ProviderError> {
+            self.refreshes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(gateway_core::RefreshedCredential {
+                credential: "fresh".into(),
+                refresh_token: Some("rt2".into()),
+                expires_at: Some(gateway_core::now_ms() + 86_400_000),
+            }))
+        }
+        async fn models(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<Vec<RemoteModel>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn chat(
+            &self,
+            _client: &reqwest::Client,
+            account: &gateway_core::AccountView<'_>,
+            _request: &Value,
+            _upstream_model: &str,
+        ) -> Result<gateway_core::ChatStream, ProviderError> {
+            if account.credential == "fresh" {
+                Ok(Box::pin(futures::stream::empty()))
+            } else {
+                Err(ProviderError::Auth("token expired".into()))
+            }
+        }
+        async fn checkin(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<gateway_core::CheckinOutcome, ProviderError> {
+            Ok(gateway_core::CheckinOutcome {
+                status: "skipped".into(),
+                message: "test".into(),
+                reward: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_failure_refreshes_token_and_retries_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-refresh-auth-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider_impl = Arc::new(RefreshProvider::default());
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let mut base = routing_state(&dir);
+        base.providers = vec![provider.clone()];
+        let state = Arc::new(base);
+        let mut account = Account::new("fake", "acc", "stale");
+        account.refresh_token = Some("rt1".into());
+        let account_id = account.id.clone();
+        state
+            .store
+            .write()
+            .unwrap()
+            .data
+            .accounts
+            .push(account.clone());
+
+        let result = open_stream(
+            &state,
+            provider.clone(),
+            vec![account],
+            &serde_json::json!({}),
+            "m",
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(provider_impl.calls(), 1);
+        {
+            let store = state.store.read().unwrap();
+            let stored = store.account(&account_id).unwrap();
+            assert_eq!(stored.credential, "fresh");
+            assert_eq!(stored.refresh_token.as_deref(), Some("rt2"));
+        }
+        let saved = std::fs::read_to_string(dir.join("data.json")).unwrap();
+        assert!(saved.contains("\"fresh\""));
+        assert!(saved.contains("\"rt2\""));
+
+        // A second request that raced with the refresh reuses the new token
+        // instead of rotating the refresh token again.
+        let current = refresh_account(&state, &provider, &account_id, Some("stale"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.credential, "fresh");
+        assert_eq!(provider_impl.calls(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn proactive_refresh_persists_rotated_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-refresh-proactive-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider_impl = Arc::new(RefreshProvider::default());
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let mut base = routing_state(&dir);
+        base.providers = vec![provider.clone()];
+        let state = Arc::new(base);
+        let mut account = Account::new("fake", "acc", "due");
+        account.refresh_token = Some("rt1".into());
+        let account_id = account.id.clone();
+        state
+            .store
+            .write()
+            .unwrap()
+            .data
+            .accounts
+            .push(account);
+
+        let updated = refresh_account(&state, &provider, &account_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.credential, "fresh");
+        assert_eq!(updated.refresh_token.as_deref(), Some("rt2"));
+        assert_eq!(provider_impl.calls(), 1);
+
+        // Already fresh: the next scheduler pass is a no-op.
+        assert!(refresh_account(&state, &provider, &account_id, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(provider_impl.calls(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

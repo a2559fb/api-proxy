@@ -12,13 +12,19 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use base64::Engine;
 use futures::StreamExt;
-use gateway_core::provider::{LoginAccount, LoginPoll, LoginStart, Provider, ProviderError};
+use gateway_core::provider::{
+    LoginAccount, LoginPoll, LoginStart, Provider, ProviderError, RefreshedCredential,
+};
 use gateway_core::{AccountView, Balance, ChatDelta, ChatStream, CheckinOutcome, RemoteModel};
 use serde_json::{json, Map, Value};
 
 const CHAT_PATH: &str = "/v2/chat/completions";
 const MODELS_PATH: &str = "/v2/models";
 const CONFIG_PATH: &str = "/v3/config";
+const REFRESH_PATH: &str = "/v2/plugin/auth/token/refresh";
+/// Refresh a little over a week before expiry so the rotated refresh token
+/// never gets close to its own (slightly later) deadline.
+const REFRESH_LEAD_MS: i64 = 7 * 24 * 3600 * 1000;
 const CHECKIN_STATUS_PATH: &str = "/billing/meter/checkin-activity-status";
 const CN_CHECKIN_STATUS_PATH: &str = "/v2/billing/meter/checkin-activity-status";
 const CHECKIN_CLAIM_PATH: &str = "/v2/billing/meter/daily-checkin";
@@ -743,6 +749,155 @@ fn looks_like_model_plan_gate(body: &str) -> bool {
     mentions_model && mentions_denial || lower.contains("pricingurl")
 }
 
+/// Hosts to try for token refresh, ordered by the credential's own issuer so
+/// CN/global or CodeBuddy/WorkBuddy tokens hit the matching plugin endpoint.
+fn refresh_bases(account: &AccountView<'_>) -> Vec<String> {
+    let base = WorkBuddyProvider::base(account);
+    if account
+        .base_url
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return vec![base];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |value: &str| {
+        let value = value.trim_end_matches('/').to_string();
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    if let Some(host) = jwt_issuer_host(account.credential) {
+        match host.as_str() {
+            "www.workbuddy.cn" => push("https://www.workbuddy.cn"),
+            "www.codebuddy.cn" => {
+                push("https://copilot.tencent.com");
+                push("https://www.codebuddy.cn");
+            }
+            "www.workbuddy.ai" => push("https://www.workbuddy.ai"),
+            "www.codebuddy.ai" => push("https://www.codebuddy.ai"),
+            "copilot.tencent.com" => push("https://copilot.tencent.com"),
+            _ => {}
+        }
+    }
+    push(&base);
+    if WorkBuddyProvider::is_global(account) {
+        push("https://www.codebuddy.ai");
+        push("https://www.workbuddy.ai");
+    } else {
+        push("https://copilot.tencent.com");
+        push("https://www.workbuddy.cn");
+    }
+    out
+}
+
+fn norm_timestamp_ms(value: f64) -> Option<i64> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    // Some upstream builds return seconds while others return milliseconds.
+    if value < 100_000_000_000.0 {
+        Some((value * 1000.0) as i64)
+    } else {
+        Some(value as i64)
+    }
+}
+
+fn parse_refresh_response(
+    value: &Value,
+    old_refresh: &str,
+    now: i64,
+) -> Result<RefreshedCredential, String> {
+    let code = value.get("code").and_then(|c| {
+        c.as_i64()
+            .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+    });
+    if code != Some(0) {
+        let msg = value
+            .get("msg")
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Err(format!(
+            "code={}: {}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            msg
+        ));
+    }
+    let data = value
+        .get("data")
+        .filter(|d| d.is_object())
+        .ok_or_else(|| "续期响应缺少 data".to_string())?;
+    let credential = ["accessToken", "access_token", "token"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "续期响应缺少 accessToken".to_string())?
+        .to_string();
+    let refresh_token = ["refreshToken", "refresh_token"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let old = old_refresh.trim();
+            (!old.is_empty()).then(|| old.to_string())
+        });
+    let expires_at = ["expiresAt", "expires_at"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(numeric).and_then(norm_timestamp_ms))
+        .or_else(|| {
+            ["expiresIn", "expires_in"]
+                .iter()
+                .find_map(|k| data.get(*k).and_then(numeric))
+                .filter(|secs| *secs > 0.0)
+                .map(|secs| now + (secs * 1000.0) as i64)
+        })
+        .or_else(|| jwt_expiry_ms(&credential));
+    Ok(RefreshedCredential {
+        credential,
+        refresh_token,
+        expires_at,
+    })
+}
+
+fn refresh_failure(status: u16, text: &str) -> ProviderError {
+    let msg = format!(
+        "HTTP {status}: {}",
+        text.chars().take(300).collect::<String>()
+    );
+    match status {
+        429 => ProviderError::RateLimited {
+            message: format!("令牌续期限流: {msg}"),
+            retry_after_ms: 60_000,
+        },
+        400 | 401 | 403 => ProviderError::Auth(format!("令牌续期被拒绝（需重新授权）: {msg}")),
+        _ => ProviderError::Unavailable(format!("令牌续期失败: {msg}")),
+    }
+}
+
+fn refresh_body_failure(text: &str, detail: &str) -> ProviderError {
+    let lowered = text.to_ascii_lowercase();
+    let dead = lowered.contains("expired")
+        || lowered.contains("invalid")
+        || lowered.contains("revoked")
+        || lowered.contains("format error")
+        || detail.contains("12153")
+        || detail.contains("10001");
+    let msg = format!(
+        "{}: {}",
+        detail,
+        text.chars().take(300).collect::<String>()
+    );
+    if dead {
+        ProviderError::Auth(format!("刷新令牌已失效（需重新授权）: {msg}"))
+    } else {
+        ProviderError::Unavailable(format!("令牌续期失败: {msg}"))
+    }
+}
+
 fn classify(status: u16, body: &str) -> ProviderError {
     let msg = format!(
         "HTTP {status}: {}",
@@ -949,6 +1104,76 @@ impl Provider for WorkBuddyProvider {
 
     async fn cancel_login(&self, flow_id: &str) {
         self.logins.lock().unwrap().remove(flow_id);
+    }
+
+    fn credential_needs_refresh(&self, account: &AccountView<'_>) -> bool {
+        if account.credential.starts_with("ck_") {
+            return false;
+        }
+        if account
+            .refresh_token
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return false;
+        }
+        let expires_at = account
+            .expires_at
+            .filter(|t| *t > 0)
+            .or_else(|| jwt_expiry_ms(account.credential));
+        expires_at
+            .map(|t| t - gateway_core::now_ms() <= REFRESH_LEAD_MS)
+            .unwrap_or(false)
+    }
+
+    async fn refresh_credential(
+        &self,
+        client: &reqwest::Client,
+        account: &AccountView<'_>,
+    ) -> Result<Option<RefreshedCredential>, ProviderError> {
+        let refresh_token = account.refresh_token.map(str::trim).unwrap_or("");
+        if refresh_token.is_empty() || account.credential.starts_with("ck_") {
+            return Ok(None);
+        }
+        let mut route_errors = Vec::new();
+        for base in refresh_bases(account) {
+            let req = Self::apply_auth(
+                client.post(format!("{base}{REFRESH_PATH}")),
+                account.credential,
+                account,
+                &base,
+            )
+            .timeout(std::time::Duration::from_secs(20))
+            .header("Accept", "application/json")
+            .header("X-Refresh-Token", refresh_token)
+            .header("X-Auth-Refresh-Source", "ide-main")
+            .json(&json!({}));
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ProviderError::Unavailable(format!("令牌续期请求失败: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if matches!(status, 404 | 405) {
+                route_errors.push(format!("{base} HTTP {status}"));
+                continue;
+            }
+            if status >= 400 {
+                return Err(refresh_failure(status, &text));
+            }
+            let value: Value = serde_json::from_str(&text).map_err(|e| {
+                ProviderError::Unavailable(format!("令牌续期响应解析失败: {e}"))
+            })?;
+            return match parse_refresh_response(&value, refresh_token, gateway_core::now_ms()) {
+                Ok(creds) => Ok(Some(creds)),
+                Err(detail) => Err(refresh_body_failure(&text, &detail)),
+            };
+        }
+        Err(ProviderError::Unavailable(format!(
+            "令牌续期端点不可用: {}",
+            route_errors.join("; ")
+        )))
     }
 
     fn fallback_models(&self) -> Vec<RemoteModel> {
@@ -2056,6 +2281,15 @@ fn jwt_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&raw).ok()
 }
 
+fn jwt_expiry_ms(token: &str) -> Option<i64> {
+    let claims = jwt_claims(token)?;
+    let exp = claims.get("exp")?;
+    let secs = exp
+        .as_i64()
+        .or_else(|| exp.as_str().and_then(|s| s.parse().ok()))?;
+    (secs > 0).then_some(secs * 1000)
+}
+
 fn first_claim(claims: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| {
         claims
@@ -2689,5 +2923,212 @@ mod tests {
         let v = json!({"data": {"models": [{"id": "hy4", "display_name": "Hy4"}]}});
         let models = parse_models(&v);
         assert!(models.iter().any(|m| m.id == "hy4" && m.name == "Hy4"));
+    }
+
+    #[test]
+    fn jwt_expiry_and_refresh_due_detection() {
+        use base64::Engine;
+        let now = gateway_core::now_ms();
+        let claims = json!({"exp": (now + 24 * 3600 * 1000) / 1000}).to_string();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        let token = format!("h.{payload}.s");
+        assert!(jwt_expiry_ms(&token)
+            .map(|exp| exp <= now + 2 * 24 * 3600 * 1000)
+            .unwrap_or(false));
+
+        let provider = WorkBuddyProvider::new();
+        let account = AccountView {
+            id: "a",
+            name: "cn",
+            credential: &token,
+            region: Some("cn"),
+            base_url: None,
+            refresh_token: Some("rt"),
+            expires_at: Some(now + 24 * 3600 * 1000),
+        };
+        assert!(provider.credential_needs_refresh(&account));
+
+        let far = AccountView {
+            expires_at: Some(now + 20 * 24 * 3600 * 1000),
+            ..account.clone()
+        };
+        assert!(!provider.credential_needs_refresh(&far));
+
+        // Static ck_ keys and accounts without a refresh token never auto-refresh.
+        let key = AccountView {
+            credential: "ck_static",
+            expires_at: Some(now - 1),
+            ..account.clone()
+        };
+        assert!(!provider.credential_needs_refresh(&key));
+        let no_rt = AccountView {
+            refresh_token: None,
+            ..account.clone()
+        };
+        assert!(!provider.credential_needs_refresh(&no_rt));
+    }
+
+    #[test]
+    fn parses_refresh_response_variants() {
+        let now = 1_700_000_000_000i64;
+        let ok = json!({
+            "code": 0,
+            "data": {
+                "accessToken": "new-access",
+                "refreshToken": "new-refresh",
+                "expiresIn": 3600
+            }
+        });
+        let creds = parse_refresh_response(&ok, "old-refresh", now).unwrap();
+        assert_eq!(creds.credential, "new-access");
+        assert_eq!(creds.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(creds.expires_at, Some(now + 3600 * 1000));
+
+        // A response that does not rotate the refresh token keeps the old one.
+        let no_rotate = json!({"code": 0, "data": {"accessToken": "x", "expiresAt": 1700000000}});
+        let creds = parse_refresh_response(&no_rotate, "old-refresh", now).unwrap();
+        assert_eq!(creds.refresh_token.as_deref(), Some("old-refresh"));
+        assert_eq!(creds.expires_at, Some(1_700_000_000_000));
+
+        let rejected = json!({"code": 12153, "msg": "refresh token failed: token format error"});
+        let err = parse_refresh_response(&rejected, "old", now).unwrap_err();
+        assert!(err.contains("12153"));
+        let body = rejected.to_string();
+        assert!(matches!(
+            refresh_body_failure(&body, &err),
+            ProviderError::Auth(_)
+        ));
+    }
+
+    #[test]
+    fn refresh_bases_follow_token_issuer() {
+        use base64::Engine;
+        let make = |iss: &str| {
+            let claims = json!({"iss": iss}).to_string();
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            format!("h.{payload}.s")
+        };
+        let cn_token = make("https://www.workbuddy.cn/auth/realms/copilot");
+        let account = AccountView {
+            id: "a",
+            name: "cn",
+            credential: &cn_token,
+            region: Some("cn"),
+            base_url: None,
+            refresh_token: Some("rt"),
+            expires_at: None,
+        };
+        let bases = refresh_bases(&account);
+        assert_eq!(bases[0], "https://www.workbuddy.cn");
+
+        let intl_token = make("https://www.workbuddy.ai/auth/realms/copilot");
+        let account = AccountView {
+            credential: &intl_token,
+            region: Some("global"),
+            ..account.clone()
+        };
+        let bases = refresh_bases(&account);
+        assert_eq!(bases[0], "https://www.workbuddy.ai");
+
+        // Explicit base override (used by tests/self-hosted mirrors) is exclusive.
+        let account = AccountView {
+            base_url: Some("http://127.0.0.1:9999"),
+            ..account.clone()
+        };
+        assert_eq!(refresh_bases(&account), vec!["http://127.0.0.1:9999"]);
+    }
+
+    #[tokio::test]
+    async fn refresh_credential_posts_plugin_refresh_request() {
+        use base64::Engine;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new((String::new(), String::new())));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let split = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| i + 4)
+                .unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body_bytes = buf[split..].to_vec();
+            while body_bytes.len() < content_length {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&chunk[..n]);
+            }
+            *server_seen.lock().unwrap() =
+                (head, String::from_utf8_lossy(&body_bytes).to_string());
+            let body = r#"{"code":0,"data":{"accessToken":"new-token","refreshToken":"new-refresh","expiresIn":3600}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let claims = json!({
+            "iss": "https://www.codebuddy.cn/auth/realms/copilot",
+            "exp": (gateway_core::now_ms() / 1000) + 3600
+        })
+        .to_string();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        let credential = format!("h.{payload}.s");
+        let base = format!("http://{addr}");
+        let account = AccountView {
+            id: "a",
+            name: "cn",
+            credential: &credential,
+            region: Some("cn"),
+            base_url: Some(&base),
+            refresh_token: Some("old-refresh"),
+            expires_at: None,
+        };
+        let provider = WorkBuddyProvider::new();
+        let creds = provider
+            .refresh_credential(&reqwest::Client::new(), &account)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(creds.credential, "new-token");
+        assert_eq!(creds.refresh_token.as_deref(), Some("new-refresh"));
+        assert!(creds.expires_at.unwrap() > gateway_core::now_ms());
+        let seen = seen.lock().unwrap();
+        assert!(seen.0.starts_with("post /v2/plugin/auth/token/refresh"));
+        assert!(seen.0.contains("x-refresh-token: old-refresh"));
+        assert!(seen.0.contains("authorization: bearer h."));
+        assert!(seen.0.contains("x-auth-refresh-source: ide-main"));
+        assert!(seen.0.contains("x-domain: www.codebuddy.cn"));
+        assert_eq!(seen.1.trim(), "{}");
     }
 }
