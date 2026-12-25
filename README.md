@@ -251,12 +251,14 @@ client → /v1/chat/completions
 ## 已知边界
 
 - WorkBuddy 返回的模型/套餐权限拒绝（包括部分 403 响应）按账号级模型不可用处理，不会误判为凭证失效停用账号
-- WorkBuddy 请求按官方客户端补齐渠道校验头（`X-CodeBuddy-Request`、`X-Request-ID`、`X-Conversation-*`、IDE/Agent 身份等）；缺少这些标识时上游会以 `400 / 11128 request illegal` 判定“非官方客户端”并拦截
+- WorkBuddy 请求按官方客户端补齐渠道校验头（`X-CodeBuddy-Request`、`X-Request-ID`、`X-Conversation-*`、IDE/Agent 身份、CN 的 `X-Client-*`、`X-Stainless-*` 等）；同一会话的 `X-Conversation-ID` 与 `X-Root-Request-ID` 保持稳定，`X-Request-ID` 每次请求重新生成（等于 `X-Conversation-Message-ID`），聊天请求使用官方 `Accept: application/json`、HTTP/1.1 与 Node 风格压缩声明，缺失这些标识时上游会以 `400 / 11128` 判定“非官方客户端”并拦截
+- WorkBuddy 11128 的另外两类成因也已在出站前处理：`developer` 角色统一转为 `system` 并保证首条消息是 `system`；国内版把原始 system 提示词移入首条 user 的 `<instructions>`、替换为中性 system，同时把已知第三方 Agent 指纹词（如 `DeepSeek Harness`、`Codex CLI`、`Claude Code`）用零宽空格打断，避免上游按 system prompt 关键词拦截
+- 11128 归类为请求级渠道校验错误：provider 内换新请求 ID 重试一次，仍被拦截则直接返回 400 并停止在该提供商的账号池内继续换号重放同一请求
 - WorkBuddy 签到按账号区域调用：国内走账号计费域的 `/v2/billing/meter/*`，国际账号走账号自身的 `codebuddy.ai` / `workbuddy.ai` 计费域；国际账号先查询签到活动状态，活动未开启时显示跳过，避免把跨域 401 误报为凭证无效；仅 OAuth 登录账号可签，`ck_` Key 会显示跳过
 - 周期性福利仅覆盖已确认会重置的项目（每日签到、连登兑换、抽奖次数、旅行到达礼物）；成长任务奖励、企业版福利、礼包/补偿、盲盒、补签卡与限时活动不在自动领取范围
 - Qoder 签到依赖官方活动接口；无活动时返回“暂无可签到活动”
-- WorkBuddy / CodeBuddy OAuth 会自动续期：后台每小时检查一次，距 access token 到期不足 7 天时调用 `/v2/plugin/auth/token/refresh` 轮换 access token 与 refresh token；请求遇到 401/403 也会立即续期并重试一次。若服务长期未运行导致 refresh token 也过期（约 29 天），仍需重新授权
-- Qoder OAuth 设备令牌同样自动续期：后台每小时检查一次，距 access token 到期不足 7 天时调用 `{OpenAPI}/api/v1/deviceToken/refresh` 轮换 `dt-` / `drt-`（PAT 任务令牌走 `/api/v1/jobToken/refresh`）；上游每次刷新都会轮换 refresh token。若 refresh token 也过期，仍需重新授权
+- WorkBuddy / CodeBuddy OAuth 会自动续期：后台每小时检查一次，距 access token 到期不足 7 天时调用 `/v2/plugin/auth/token/refresh` 轮换 access token 与 refresh token；请求遇到 401/403 也会立即续期并重试一次。refresh token 是一次性轮换的：续期被拒（如 `12153 refresh token revoked`）或结果未知（超时/5xx）后网关会停止自动重试并标记「需重新登录」，避免重放旧令牌导致整个会话族被吊销；此时需重新授权。平台侧也可能提前吊销凭证（1–3 天），只能重新登录
+- Qoder OAuth 设备令牌同样自动续期：后台每小时检查一次，距 access token 到期不足 7 天时调用 `{OpenAPI}/api/v1/deviceToken/refresh` 轮换 `dt-` / `drt-`（PAT 任务令牌走 `/api/v1/jobToken/refresh`）；上游每次刷新都会轮换 refresh token。续期被拒或结果未知后同样停止自动重试并标记「需重新登录」，refresh token 过期后仍需重新授权
 - 请求日志仅记录元数据（不含提示词/回复正文）；默认 10 条，展开后每页 50 条
 - Qoder 自定义 Base URL 同时用于 OAuth/签到 OpenAPI；一般建议留空
 - 上游非流式请求也不做本地模型参数校验，错误按上游状态码回传

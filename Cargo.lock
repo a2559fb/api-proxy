@@ -1238,6 +1238,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "gateway-core",
+ "md5",
  "rand 0.8.8",
  "reqwest",
  "serde_json",

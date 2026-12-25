@@ -83,6 +83,11 @@ pub struct Account {
     /// OAuth refresh token, when the login flow supplied one.
     #[serde(default)]
     pub refresh_token: Option<String>,
+    /// When upstream rejected the refresh token (or the refresh outcome is
+    /// unknown) so automatic renewal must stop replaying it until the next
+    /// interactive login. Epoch milliseconds.
+    #[serde(default)]
+    pub refresh_rejected_at: Option<i64>,
     /// Credential expiry in epoch milliseconds (0/None = unknown).
     #[serde(default)]
     pub expires_at: Option<i64>,
@@ -118,6 +123,7 @@ impl Account {
             name: name.to_string(),
             credential: credential.trim().to_string(),
             refresh_token: None,
+            refresh_rejected_at: None,
             expires_at: None,
             remote_id: None,
             region: None,

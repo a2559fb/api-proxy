@@ -313,6 +313,9 @@ fn refresh_failure(status: u16, text: &str) -> ProviderError {
         400 | 401 | 403 => ProviderError::Auth(format!(
             "刷新令牌已失效或与所选站点不符（需重新授权）: {msg}"
         )),
+        408 | 500..=599 => {
+            ProviderError::RefreshUncertain(format!("刷新令牌续期结果未知: {msg}"))
+        }
         _ => ProviderError::Unavailable(format!("刷新令牌续期失败: {msg}")),
     }
 }
@@ -993,14 +996,28 @@ impl Provider for QoderProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ProviderError::Unavailable(format!("刷新令牌请求失败: {e}")))?;
+            .map_err(|e| {
+                if e.is_connect() {
+                    ProviderError::Unavailable(format!("刷新令牌请求失败: {e}"))
+                } else {
+                    ProviderError::RefreshUncertain(format!("刷新令牌请求结果未知: {e}"))
+                }
+            })?;
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(err) if status < 400 => {
+                return Err(ProviderError::RefreshUncertain(format!(
+                    "刷新令牌响应读取失败: {err}"
+                )));
+            }
+            Err(_) => String::new(),
+        };
         if status >= 400 {
             return Err(refresh_failure(status, &text));
         }
         let value: Value = serde_json::from_str(&text)
-            .map_err(|e| ProviderError::Unavailable(format!("刷新令牌响应解析失败: {e}")))?;
+            .map_err(|e| ProviderError::RefreshUncertain(format!("刷新令牌响应解析失败: {e}")))?;
         match parse_refresh_response(&value, refresh_token, gateway_core::now_ms()) {
             Ok(creds) => Ok(Some(creds)),
             Err(detail) => Err(refresh_body_failure(&text, &detail)),

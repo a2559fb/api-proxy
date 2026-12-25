@@ -177,6 +177,16 @@ pub enum ProviderError {
     },
     #[error("上游不可用: {0}")]
     Unavailable(String),
+    /// Upstream rejected the request at the channel/risk gate (e.g. WorkBuddy
+    /// 11128). This is a property of the request, not of the account, so the
+    /// gateway must not fan the same request out across every account.
+    #[error("请求未通过上游渠道校验: {0}")]
+    ChannelBlocked(String),
+    /// A token refresh request may have reached upstream, so its outcome
+    /// (and the one-shot refresh token) is unknown. Callers must not replay
+    /// the same refresh token automatically.
+    #[error("凭证续期结果未知: {0}")]
+    RefreshUncertain(String),
 }
 
 impl ProviderError {
@@ -199,7 +209,8 @@ impl ProviderError {
             ProviderError::BadRequest(_) => 400,
             ProviderError::Quota(_) => 429,
             ProviderError::RateLimited { .. } => 429,
-            ProviderError::Unavailable(_) => 502,
+            ProviderError::Unavailable(_) | ProviderError::RefreshUncertain(_) => 502,
+            ProviderError::ChannelBlocked(_) => 400,
         }
     }
 }

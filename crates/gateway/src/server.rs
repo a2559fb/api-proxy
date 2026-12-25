@@ -171,7 +171,8 @@ fn provider_error_response(err: &ProviderError) -> Response {
         ProviderError::Auth(_) => "authentication_error",
         ProviderError::BadRequest(_) => "invalid_request_error",
         ProviderError::Quota(_) | ProviderError::RateLimited { .. } => "rate_limit_error",
-        ProviderError::Unavailable(_) => "upstream_error",
+        ProviderError::Unavailable(_) | ProviderError::RefreshUncertain(_) => "upstream_error",
+        ProviderError::ChannelBlocked(_) => "invalid_request_error",
     };
     json_error(status, err.to_string(), kind)
 }
@@ -573,6 +574,69 @@ fn owned_view_for(state: &AppState, account: &Account) -> OwnedView {
     view_owned(account_view(&store, account))
 }
 
+/// If another process (or a manual edit) rotated this account's credentials
+/// in `data.json`, adopt them instead of replaying our older one-shot refresh
+/// token (which upstream would reject as a replay and revoke).
+fn reconcile_account_from_disk(
+    state: &AppState,
+    account_id: &str,
+    current: &Account,
+) -> Option<Account> {
+    let path = state.store.read().unwrap().path.clone();
+    let raw = std::fs::read(&path).ok()?;
+    let disk: gateway_core::StoreFile = serde_json::from_slice(&raw).ok()?;
+    let disk_account = disk.accounts.into_iter().find(|a| a.id == account_id)?;
+    let changed = disk_account.credential != current.credential
+        || disk_account.refresh_token != current.refresh_token;
+    if !changed {
+        return None;
+    }
+    let mut store = state.store.write().unwrap();
+    let updated = {
+        let mem = store
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)?;
+        if mem.credential == disk_account.credential
+            && mem.refresh_token == disk_account.refresh_token
+        {
+            return None;
+        }
+        mem.credential = disk_account.credential.clone();
+        mem.refresh_token = disk_account.refresh_token.clone();
+        mem.refresh_rejected_at = disk_account.refresh_rejected_at;
+        mem.expires_at = disk_account.expires_at;
+        mem.clone()
+    };
+    drop(store);
+    tracing::info!(
+        account = %updated.name,
+        account_id,
+        "adopted rotated OAuth credentials from data.json"
+    );
+    Some(updated)
+}
+
+fn mark_refresh_blocked(state: &AppState, account_id: &str, reason: &str) {
+    let mut store = state.store.write().unwrap();
+    if let Some(account) = store
+        .data
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == account_id)
+    {
+        account.refresh_rejected_at = Some(gateway_core::now_ms());
+        account.last_error = Some(format!(
+            "凭证自动续期失败，请重新授权: {}",
+            reason.chars().take(240).collect::<String>()
+        ));
+        if let Err(err) = store.save() {
+            tracing::warn!(account_id, error = %err, "failed to persist refresh failure state");
+        }
+    }
+}
+
 /// Refresh one account's credential when due (or after an auth failure).
 ///
 /// `stale_credential` is `None` for proactive renewal and `Some(credential)`
@@ -594,14 +658,15 @@ async fn refresh_account(
     };
     let _guard = lock.lock().await;
 
-    let (account, view) = {
+    let account = {
         let store = state.store.read().unwrap();
         let Some(account) = store.account(account_id).cloned() else {
             return Ok(None);
         };
-        let view = view_owned(account_view(&store, &account));
-        (account, view)
+        account
     };
+    let account = reconcile_account_from_disk(state, account_id, &account).unwrap_or(account);
+    let view = owned_view_for(state, &account);
     let should_refresh = match stale_credential {
         Some(stale) => {
             if account.credential != stale {
@@ -615,6 +680,12 @@ async fn refresh_account(
     if !should_refresh {
         return Ok(None);
     }
+    // Upstream executes a one-shot refresh-token rotation: replaying a token
+    // already rejected (revoked/expired) or one whose exchange outcome is
+    // unknown would revoke the whole session family. Wait for re-login.
+    if account.refresh_rejected_at.is_some() {
+        return Ok(None);
+    }
     if account
         .refresh_token
         .as_deref()
@@ -624,11 +695,28 @@ async fn refresh_account(
     {
         return Ok(None);
     }
-    let Some(refreshed) = provider
+    let refreshed = match provider
         .refresh_credential(&state.client, &view.as_view())
-        .await?
-    else {
-        return Ok(None);
+        .await
+    {
+        Ok(Some(refreshed)) => refreshed,
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            let block = matches!(
+                err,
+                ProviderError::Auth(_) | ProviderError::RefreshUncertain(_)
+            );
+            if block {
+                mark_refresh_blocked(state, account_id, &err.to_string());
+                tracing::warn!(
+                    provider = provider.id(),
+                    account = %account.name,
+                    error = %err,
+                    "OAuth 凭证续期被拒绝或结果未知，已停止自动续期，请重新授权"
+                );
+            }
+            return Err(err);
+        }
     };
     if refreshed.credential.trim().is_empty() {
         return Ok(None);
@@ -661,6 +749,7 @@ async fn refresh_account(
             current.refresh_token = Some(refresh_token.to_string());
         }
         current.expires_at = refreshed.expires_at;
+        current.refresh_rejected_at = None;
         current.clone()
     };
     if let Err(err) = store.save() {
@@ -863,6 +952,12 @@ async fn open_stream(
             }
             Err(err) => {
                 tracing::warn!(provider = provider.id(), account = %account.name, error = %err, "chat open failed");
+                if matches!(err, ProviderError::ChannelBlocked(_)) {
+                    // The request itself was rejected before reaching a model.
+                    // Retrying the identical payload on other accounts only
+                    // multiplies risk-control hits, so stop here.
+                    return Err(err);
+                }
                 match limit_from_error(&err) {
                     Some((duration, reason)) => limit_hint = Some((duration, reason)),
                     None => all_limited = false,
@@ -2395,6 +2490,7 @@ fn account_json(state: &AppState, account: &Account) -> Value {
         "expires_at": account.expires_at,
         "remote_id": account.remote_id,
         "has_refresh_token": account.refresh_token.is_some(),
+        "needs_relogin": account.refresh_rejected_at.is_some(),
     })
 }
 
@@ -3009,6 +3105,7 @@ async fn admin_login_poll(
                         let a = &mut store.data.accounts[index];
                         a.credential = login.credential.clone();
                         a.refresh_token = login.refresh_token.clone();
+                        a.refresh_rejected_at = None;
                         a.expires_at = login.expires_at;
                         if login.remote_id.is_some() {
                             a.remote_id = login.remote_id.clone();
@@ -4492,6 +4589,203 @@ mod routing_tests {
             .unwrap()
             .is_none());
         assert_eq!(provider_impl.calls(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct RejectingProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        error: fn() -> ProviderError,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for RejectingProvider {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn name(&self) -> &'static str {
+            "Fake"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "http://localhost"
+        }
+        fn fallback_models(&self) -> Vec<RemoteModel> {
+            Vec::new()
+        }
+        fn credential_needs_refresh(&self, _account: &gateway_core::AccountView<'_>) -> bool {
+            true
+        }
+        async fn refresh_credential(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<Option<gateway_core::RefreshedCredential>, ProviderError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err((self.error)())
+        }
+        async fn models(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<Vec<RemoteModel>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn chat(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+            _request: &Value,
+            _upstream_model: &str,
+        ) -> Result<gateway_core::ChatStream, ProviderError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        async fn checkin(
+            &self,
+            _client: &reqwest::Client,
+            _account: &gateway_core::AccountView<'_>,
+        ) -> Result<gateway_core::CheckinOutcome, ProviderError> {
+            Ok(gateway_core::CheckinOutcome {
+                status: "skipped".into(),
+                message: "test".into(),
+                reward: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_or_uncertain_refresh_is_not_replayed() {
+        for (make_error, expected_auth) in [
+            (
+                (|| ProviderError::Auth("12153 refresh token revoked".into()))
+                    as fn() -> ProviderError,
+                true,
+            ),
+            (
+                (|| ProviderError::RefreshUncertain("timeout after send".into()))
+                    as fn() -> ProviderError,
+                false,
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "apip-refresh-block-test-{}-{}",
+                std::process::id(),
+                gateway_core::now_ms()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let provider_impl = Arc::new(RejectingProvider {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                error: make_error,
+            });
+            let provider: Arc<dyn Provider> = provider_impl.clone();
+            let mut base = routing_state(&dir);
+            base.providers = vec![provider.clone()];
+            let state = Arc::new(base);
+            let mut account = Account::new("fake", "acc", "old-access");
+            account.refresh_token = Some("old-refresh".into());
+            let account_id = account.id.clone();
+            state
+                .store
+                .write()
+                .unwrap()
+                .data
+                .accounts
+                .push(account);
+
+            let err = refresh_account(&state, &provider, &account_id, None)
+                .await
+                .unwrap_err();
+            assert_eq!(matches!(err, ProviderError::Auth(_)), expected_auth);
+            assert_eq!(provider_impl.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            {
+                let store = state.store.read().unwrap();
+                let stored = store.account(&account_id).unwrap();
+                assert!(stored.refresh_rejected_at.is_some());
+                assert!(stored
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("重新授权"));
+            }
+            // A dead/unknown one-shot refresh token must never be replayed by
+            // later scheduler or request-path passes.
+            assert!(refresh_account(&state, &provider, &account_id, None)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(refresh_account(&state, &provider, &account_id, Some("old-access"))
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(provider_impl.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // Re-login clears the block and restores auto-refresh.
+            {
+                let mut store = state.store.write().unwrap();
+                let stored = store
+                    .data
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == account_id)
+                    .unwrap();
+                stored.refresh_rejected_at = None;
+                stored.credential = "new-access".into();
+                store.save().unwrap();
+            }
+            assert!(refresh_account(&state, &provider, &account_id, None)
+                .await
+                .is_err());
+            assert_eq!(provider_impl.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn adopts_credentials_rotated_by_another_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-refresh-adopt-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider_impl = Arc::new(RefreshProvider::default());
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let mut base = routing_state(&dir);
+        base.providers = vec![provider.clone()];
+        let state = Arc::new(base);
+        let mut account = Account::new("fake", "acc", "due");
+        account.refresh_token = Some("rt-old".into());
+        let account_id = account.id.clone();
+        state
+            .store
+            .write()
+            .unwrap()
+            .data
+            .accounts
+            .push(account.clone());
+
+        // Simulate another process rotating the credentials in data.json.
+        let mut disk = state.store.read().unwrap().data.clone();
+        let entry = disk
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .unwrap();
+        entry.credential = "disk-access".into();
+        entry.refresh_token = Some("disk-rt".into());
+        entry.expires_at = Some(gateway_core::now_ms() + 86_400_000);
+        std::fs::write(
+            dir.join("data.json"),
+            serde_json::to_vec_pretty(&disk).unwrap(),
+        )
+        .unwrap();
+
+        let adopted = refresh_account(&state, &provider, &account_id, Some("due"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.credential, "disk-access");
+        assert_eq!(adopted.refresh_token.as_deref(), Some("disk-rt"));
+        assert_eq!(provider_impl.calls(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

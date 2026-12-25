@@ -221,6 +221,10 @@ async fn serve(cli: Cli, port_override: Option<u16>) -> Result<()> {
     // connect phase and each read instead, which keeps idle connections from
     // hanging while allowing arbitrarily long, data-producing completions.
     let client = reqwest::Client::builder()
+        // Official clients (CodeBuddy CLI / WorkBuddy desktop's Node fetch)
+        // speak HTTP/1.1; matching the wire protocol avoids an HTTP/2 + rustls
+        // fingerprint that differs from Node.js.
+        .http1_only()
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(
             settings.request_timeout_secs.max(10),

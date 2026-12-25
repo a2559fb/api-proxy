@@ -370,6 +370,7 @@ function renderAccounts() {
         <td>${esc(a.provider_name)}</td>
         <td>${esc(a.name)} ${a.region ? `<span class="badge">${esc(regionText(a.region))}</span>` : ""}<div class="muted mono">${esc(a.credential_hint)}${a.model_count != null ? ` · ${esc(a.model_count)} 模型` : ""}</div></td>
         <td><span class="badge ${esc(a.status)}">${esc(statusText(a.status))}</span>
+          ${a.needs_relogin ? `<span class="badge disabled" title="refresh token 已失效或续期结果未知，请在「授权登录」中重新登录">需重新登录</span>` : ""}
           ${a.last_error ? `<div class="muted" style="font-size:11px;max-width:240px">${esc(a.last_error)}</div>` : ""}</td>
         <td class="hide-sm">${a.last_checkin ? esc(a.last_checkin.message) : '<span class="muted">-</span>'}</td>
         <td class="mono">${a.reserve_credits > 0 ? esc(fmtNum(a.reserve_credits)) : '<span class="muted">-</span>'}</td>
