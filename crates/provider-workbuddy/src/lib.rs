@@ -7,10 +7,13 @@
 //! live under `/v2/billing/meter/*` and `/v2/activity/growth/*`.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use base64::Engine;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use futures::StreamExt;
 use gateway_core::provider::{
     LoginAccount, LoginPoll, LoginStart, Provider, ProviderError, RefreshedCredential,
@@ -42,8 +45,8 @@ const LOTTERY_DRAW_PATH: &str = "/v2/activity/growth/lottery/draw";
 // channel-verification ids below with `11128 request illegal`.
 const CLI_VERSION: &str = "2.181.0";
 const CLI_UA: &str = "CLI/2.181.0 CodeBuddy/2.181.0";
-const WORKBUDDY_VERSION: &str = "5.13.1";
-const CN_UA: &str = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0";
+const WORKBUDDY_VERSION: &str = "5.13.2";
+const CN_UA: &str = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
 const STAINLESS_PACKAGE_VERSION: &str = "7.39.0";
 const STAINLESS_NODE_VERSION: &str = "v22.21.1";
 /// One in-provider retry after a channel-verification rejection. The upstream
@@ -217,6 +220,12 @@ impl WorkBuddyProvider {
                 WORKBUDDY_VERSION,
             )
         };
+        let parent_span_id: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(16)
+            .collect();
         let mut headers = vec![
             ("X-Request-ID", message_id.clone()),
             ("X-Conversation-ID", conversation_id),
@@ -228,6 +237,7 @@ impl WorkBuddyProvider {
             ("b3", format!("{trace_id}-{span_id}-1")),
             ("X-B3-TraceId", trace_id),
             ("X-B3-SpanId", span_id),
+            ("X-B3-ParentSpanId", parent_span_id),
             ("X-B3-Sampled", "1".to_string()),
             ("X-Requested-With", "XMLHttpRequest".to_string()),
             ("X-CodeBuddy-Request", "1".to_string()),
@@ -264,6 +274,10 @@ impl WorkBuddyProvider {
             headers.push(("X-Client-Version", client_version.to_string()));
             headers.push(("X-Client-Platform", "windows".to_string()));
             headers.push(("X-Client-Product", "WorkBuddy".to_string()));
+            headers.push(("X-Agent-Core", "agent-cli".to_string()));
+            if let Some(token) = cn_device_token() {
+                headers.push(("X-Device-Token", token));
+            }
         }
         headers
     }
@@ -309,6 +323,22 @@ impl WorkBuddyProvider {
         }
         if !token.starts_with("ck_") {
             if let Some(uid) = jwt_subject(token) {
+                if !intl {
+                    // 5.13.x CN desktop sends its identity shape on every
+                    // authenticated first-party call: X-Auth-Method + a
+                    // base64 X-Userinfo envelope. Missing them is a client
+                    // fingerprint mismatch that gets the session revoked.
+                    let userinfo = json!({
+                        "uin": uid,
+                        "token_source": "bearer",
+                    })
+                    .to_string();
+                    let userinfo =
+                        base64::engine::general_purpose::STANDARD.encode(userinfo.as_bytes());
+                    req = req
+                        .header("X-Userinfo", userinfo)
+                        .header("X-Auth-Method", "bearer");
+                }
                 req = req.header("X-User-Id", uid);
             }
         }
@@ -1338,7 +1368,7 @@ impl Provider for WorkBuddyProvider {
                 || base.contains("workbuddy.ai");
             // Real CN clients send `plugin`; the intl plugin uses `ide-main`.
             let source = if intl { "ide-main" } else { "plugin" };
-            let req = Self::apply_refresh_auth(
+            let mut req = Self::apply_refresh_auth(
                 client.post(format!("{base}{REFRESH_PATH}")),
                 account.credential,
                 account,
@@ -1350,6 +1380,9 @@ impl Provider for WorkBuddyProvider {
             .header("X-Refresh-Token", refresh_token)
             .header("X-Auth-Refresh-Source", source)
             .json(&json!({}));
+            if !intl {
+                req = req.header("Accept-Language", "zh-CN");
+            }
             let resp = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) if err.is_connect() => {
@@ -1548,6 +1581,7 @@ impl Provider for WorkBuddyProvider {
         let base = Self::base(account);
         let intl = Self::uses_intl(account, &base);
         let payload = build_payload_for(request, upstream_model, intl);
+        let body = gzip_json(&payload)?;
         let mut channel_retries = 0usize;
         let resp = loop {
             let req = Self::apply_chat_auth(
@@ -1559,8 +1593,12 @@ impl Provider for WorkBuddyProvider {
             )
             // The official CLI/desktop sends `Accept: application/json` even
             // for stream=true; SSE is selected by the body, not this header.
+            // It also gzips the chat body (since 5.9.3); a plain JSON body is
+            // another client-fingerprint mismatch checked by CN risk control.
             .header("Accept", "application/json")
-            .json(&payload);
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "gzip")
+            .body(body.clone());
             let resp = req
                 .send()
                 .await
@@ -2124,6 +2162,30 @@ fn parse_checkin_response(status: u16, text: &str) -> Result<CheckinOutcome, Pro
             text.chars().take(300).collect::<String>()
         ))),
     }
+}
+
+
+fn gzip_json(value: &Value) -> Result<Vec<u8>, ProviderError> {
+    let raw = serde_json::to_vec(value)
+        .map_err(|e| ProviderError::BadRequest(format!("请求序列化失败: {e}")))?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&raw)
+        .map_err(|e| ProviderError::BadRequest(format!("请求压缩失败: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| ProviderError::BadRequest(format!("请求压缩失败: {e}")))
+}
+
+/// Optional Turing Shield device token for WorkBuddy CN (5.13.x verifies device
+/// identity on chat/refresh). Without the official desktop SDK we cannot mint
+/// one, so accept it from the environment when the operator has captured one.
+fn cn_device_token() -> Option<String> {
+    ["WORKBUDDY_DEVICE_TOKEN", "APIPROXY_WORKBUDDY_DEVICE_TOKEN"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 pub fn build_payload(request: &Value, model: &str) -> Value {
@@ -2956,11 +3018,14 @@ mod tests {
         assert!(cn
             .iter()
             .any(|(k, v)| *k == "User-Agent" && v.starts_with("WorkBuddy/")));
-        assert_eq!(cn_get("X-Client-Version"), "5.13.1");
+        assert_eq!(cn_get("X-Client-Version"), "5.13.2");
         assert_eq!(cn_get("X-Client-Platform"), "windows");
         assert_eq!(cn_get("X-Client-Product"), "WorkBuddy");
         assert_eq!(cn_get("X-Agent-Runtime"), "local-agent");
+        assert_eq!(cn_get("X-Agent-Core"), "agent-cli");
         assert_eq!(cn_get("X-Private-Data"), "false");
+        assert!(!cn_get("X-B3-ParentSpanId").is_empty());
+        assert!(intl.iter().all(|(k, _)| *k != "X-Agent-Core"));
     }
 
     #[test]
@@ -3312,6 +3377,129 @@ mod tests {
         assert!(headers.contains("accept: application/json"));
         assert!(!headers.contains("accept-language:"));
         assert!(!headers.contains("cli/unknown"));
+    }
+
+    #[tokio::test]
+    async fn cn_chat_sends_official_identity_and_gzip_body() {
+        use base64::Engine;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new((String::new(), Vec::<u8>::new())));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let split = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| i + 4)
+                .unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..split]).to_string();
+            let head_lower = head.to_ascii_lowercase();
+            let content_length = head_lower
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body = buf[split..].to_vec();
+            while body.len() < content_length {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            // Keep the original header values (base64 is case-sensitive).
+            *server_seen.lock().unwrap() = (head, body);
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let claims = json!({"sub": "uid-123", "exp": (gateway_core::now_ms() / 1000) + 3600})
+            .to_string();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        let credential = format!("h.{payload}.s");
+        let base = format!("http://{addr}");
+        let account = AccountView {
+            id: "a",
+            name: "cn",
+            credential: &credential,
+            region: Some("cn"),
+            base_url: Some(&base),
+            refresh_token: None,
+            expires_at: None,
+        };
+        let provider = WorkBuddyProvider::new();
+        let request = json!({
+            "model": "kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let mut stream = provider
+            .chat(&reqwest::Client::new(), &account, &request, "kimi-k3.1-pro")
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.content.as_deref(), Some("ok"));
+        server.await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        let headers = seen.0.to_ascii_lowercase();
+        assert!(headers.contains("content-encoding: gzip"));
+        assert!(headers.contains("x-auth-method: bearer"));
+        assert!(headers.contains("x-agent-core: agent-cli"));
+        assert!(headers.contains("x-client-version: 5.13.2"));
+        assert!(headers.contains(
+            "user-agent: workbuddy/5.13.2 workbuddy/5.13.2 cli/2.185.0"
+        ));
+        let userinfo = seen
+            .0
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim()
+                    .eq_ignore_ascii_case("x-userinfo")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("x-userinfo header");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&userinfo)
+            .unwrap();
+        let decoded: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(decoded["uin"], "uid-123");
+        assert_eq!(decoded["token_source"], "bearer");
+
+        let mut decoder = flate2::read::GzDecoder::new(seen.1.as_slice());
+        let mut json_text = String::new();
+        use std::io::Read;
+        decoder.read_to_string(&mut json_text).unwrap();
+        let body: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+        assert_eq!(body["stream"], true);
     }
 
     #[tokio::test]

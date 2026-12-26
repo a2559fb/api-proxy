@@ -20,6 +20,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
+flate2 = "1"
 gateway-core = { path = "crates/core" }
 md5 = "0.7"
 rand = "0.8"
