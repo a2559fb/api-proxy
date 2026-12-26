@@ -924,10 +924,12 @@ fn refresh_bases(account: &AccountView<'_>) -> Vec<String> {
     if let Some(host) = jwt_issuer_host(account.credential) {
         match host.as_str() {
             "www.workbuddy.cn" => push("https://www.workbuddy.cn"),
-            "www.codebuddy.cn" => {
-                push("https://copilot.tencent.com");
-                push("https://www.codebuddy.cn");
-            }
+            // The OAuth session (and its one-shot refresh token) belongs to
+            // the issuer realm. Presenting a www.codebuddy.cn token to
+            // copilot.tencent.com first makes idsvc reject/revoke the session
+            // with 12153 invalid_grant; always refresh on the issuer host and
+            // keep copilot only as a route fallback.
+            "www.codebuddy.cn" => push("https://www.codebuddy.cn"),
             "www.workbuddy.ai" => push("https://www.workbuddy.ai"),
             "www.codebuddy.ai" => push("https://www.codebuddy.ai"),
             "copilot.tencent.com" => push("https://copilot.tencent.com"),
@@ -3818,6 +3820,26 @@ mod tests {
         };
         let bases = refresh_bases(&account);
         assert_eq!(bases[0], "https://www.workbuddy.cn");
+
+        // A www.codebuddy.cn token must refresh on its issuer host first, not
+        // on copilot.tencent.com (which revokes the session with 12153).
+        let codebuddy_token = make("https://www.codebuddy.cn/auth/realms/copilot");
+        let codebuddy_account = AccountView {
+            credential: &codebuddy_token,
+            region: Some("cn"),
+            ..account.clone()
+        };
+        let bases = refresh_bases(&codebuddy_account);
+        assert_eq!(bases[0], "https://www.codebuddy.cn");
+        assert_eq!(
+            WorkBuddyProvider::refresh_domain(
+                &codebuddy_account,
+                "https://www.codebuddy.cn",
+                false
+            ),
+            "www.codebuddy.cn"
+        );
+        assert!(bases.contains(&"https://copilot.tencent.com".to_string()));
 
         let intl_token = make("https://www.workbuddy.ai/auth/realms/copilot");
         let account = AccountView {
