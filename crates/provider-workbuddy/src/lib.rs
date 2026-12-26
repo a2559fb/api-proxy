@@ -80,6 +80,15 @@ impl WorkBuddyProvider {
         }
     }
 
+    /// Load an optional operator-provided CN device token early during server
+    /// startup so an explicit error can explain the device-identity gate.
+    pub fn configure_device_token() {
+        // Validate and cache the value at startup; a missing token is allowed
+        // for older CN accounts/global routes and is reported by chat when it
+        // is actually required.
+        let _ = cn_device_token();
+    }
+
     fn base(account: &AccountView<'_>) -> String {
         if let Some(base) = account.base_url.filter(|s| !s.trim().is_empty()) {
             return base.trim_end_matches('/').to_string();
@@ -304,10 +313,18 @@ impl WorkBuddyProvider {
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_else(|| "www.codebuddy.ai".into())
         } else {
-            // WorkBuddy CN and CodeBuddy CN share the provider but sign tokens
-            // for different hosts; follow the token's issuer instead of always
-            // claiming to be the CodeBuddy site.
-            jwt_issuer_host(token).unwrap_or_else(|| "www.codebuddy.cn".into())
+            // WorkBuddy desktop uses the product domain (`workbuddy.cn`), not
+            // the JWT issuer host (`www.workbuddy.cn`) or CodeBuddy's domain.
+            // A mismatched X-Domain is rejected at the APISIX edge.
+            if account
+                .base_url
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                jwt_issuer_host(token).unwrap_or_else(|| "www.codebuddy.cn".into())
+            } else {
+                "workbuddy.cn".into()
+            }
         };
         let mut req = req
             .header("Authorization", format!("Bearer {token}"))
@@ -388,11 +405,15 @@ impl WorkBuddyProvider {
             return jwt_issuer_host(account.credential)
                 .unwrap_or_else(|| "www.codebuddy.cn".into());
         }
-        reqwest::Url::parse(base)
+        let host = reqwest::Url::parse(base)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .or_else(|| jwt_issuer_host(account.credential))
-            .unwrap_or_else(|| "www.codebuddy.cn".into())
+            .unwrap_or_else(|| "www.workbuddy.cn".into());
+        match host.as_str() {
+            "www.workbuddy.cn" => "workbuddy.cn".into(),
+            other => other.into(),
+        }
     }
 
     fn apply_refresh_auth(
@@ -1361,6 +1382,11 @@ impl Provider for WorkBuddyProvider {
         if refresh_token.is_empty() || account.credential.starts_with("ck_") {
             return Ok(None);
         }
+        if !Self::is_global(account) && account.base_url.is_none() && cn_device_token().is_none() {
+            return Err(ProviderError::Unavailable(
+                "WorkBuddy CN 5.13.x 需要设备令牌 X-Device-Token，请配置 WORKBUDDY_DEVICE_TOKEN_FILE 或数据目录 workbuddy-device-token".into(),
+            ));
+        }
         let mut route_errors = Vec::new();
         for base in refresh_bases(account) {
             let intl = Self::is_global(account)
@@ -1580,6 +1606,11 @@ impl Provider for WorkBuddyProvider {
     ) -> Result<ChatStream, ProviderError> {
         let base = Self::base(account);
         let intl = Self::uses_intl(account, &base);
+        if !intl && account.base_url.is_none() && cn_device_token().is_none() {
+            return Err(ProviderError::Unavailable(
+                "WorkBuddy CN 5.13.x 需要设备令牌 X-Device-Token，请配置 WORKBUDDY_DEVICE_TOKEN_FILE 或数据目录 workbuddy-device-token，避免会话被吊销".into(),
+            ));
+        }
         let payload = build_payload_for(request, upstream_model, intl);
         let body = gzip_json(&payload)?;
         let mut channel_retries = 0usize;
@@ -2177,13 +2208,46 @@ fn gzip_json(value: &Value) -> Result<Vec<u8>, ProviderError> {
         .map_err(|e| ProviderError::BadRequest(format!("请求压缩失败: {e}")))
 }
 
-/// Optional Turing Shield device token for WorkBuddy CN (5.13.x verifies device
-/// identity on chat/refresh). Without the official desktop SDK we cannot mint
-/// one, so accept it from the environment when the operator has captured one.
+/// WorkBuddy CN 5.13.x verifies Turing Shield device identity. The official
+/// desktop refreshes its token roughly every five minutes; load a fresh token
+/// from an operator-supplied file when configured, rather than only accepting
+/// a single value frozen in the process environment.
 fn cn_device_token() -> Option<String> {
-    ["WORKBUDDY_DEVICE_TOKEN", "APIPROXY_WORKBUDDY_DEVICE_TOKEN"]
-        .iter()
-        .find_map(|key| std::env::var(key).ok())
+    if let Some(path) = [
+        "WORKBUDDY_DEVICE_TOKEN_FILE",
+        "APIPROXY_WORKBUDDY_DEVICE_TOKEN_FILE",
+    ]
+    .iter()
+    .find_map(|key| std::env::var(key).ok())
+    {
+        match std::fs::read_to_string(path.trim()) {
+            Ok(value) => {
+                let token = value.trim().to_string();
+                if !token.is_empty() {
+                    return Some(token);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "读取 WorkBuddy 设备令牌文件失败");
+            }
+        }
+    }
+    if let Some(token) = [
+        "WORKBUDDY_DEVICE_TOKEN",
+        "APIPROXY_WORKBUDDY_DEVICE_TOKEN",
+    ]
+    .iter()
+    .find_map(|key| std::env::var(key).ok())
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty())
+    {
+        return Some(token);
+    }
+    // Convenient local setup: drop the current official token in this file in
+    // the APIProxy data directory (or WORKBUDDY_DEVICE_TOKEN_FILE elsewhere).
+    let path = gateway_core::data_dir().join("workbuddy-device-token");
+    std::fs::read_to_string(path)
+        .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
@@ -4036,7 +4100,7 @@ mod tests {
                 "https://www.workbuddy.cn",
                 false
             ),
-            "www.workbuddy.cn"
+            "workbuddy.cn"
         );
         let copilot_token = make("https://copilot.tencent.com/auth/realms/copilot");
         let copilot_account = AccountView {
@@ -4075,7 +4139,7 @@ mod tests {
         assert_eq!(refresh_bases(&account)[0], "https://www.workbuddy.cn");
         assert_eq!(
             WorkBuddyProvider::refresh_domain(&account, "https://www.workbuddy.cn", false),
-            "www.workbuddy.cn"
+            "workbuddy.cn"
         );
         assert_eq!(
             WorkBuddyProvider::refresh_domain(&account, "https://copilot.tencent.com", false),

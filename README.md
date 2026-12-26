@@ -254,7 +254,7 @@ client → /v1/chat/completions
 - WorkBuddy 请求按官方客户端补齐渠道校验头（`X-CodeBuddy-Request`、`X-Request-ID`、`X-Conversation-*`、IDE/Agent 身份、CN 的 `X-Client-*` / `X-Auth-Method` / base64 `X-Userinfo` / `X-Agent-Core`、`X-Stainless-*`、B3/OTel trace 等）；同一会话的 `X-Conversation-ID` 与 `X-Root-Request-ID` 保持稳定，`X-Request-ID` 每次请求重新生成（等于 `X-Conversation-Message-ID`），聊天请求使用官方 `Accept: application/json`、gzip 压缩请求体、HTTP/1.1 与 Node 风格压缩声明，缺失这些标识时上游会以 `400 / 11128` 拦截，或把会话判定为非官方客户端并提前吊销（表现为后续续期返回 `12153 refresh token revoked`）
 - WorkBuddy 11128 的另外两类成因也已在出站前处理：`developer` 角色统一转为 `system` 并保证首条消息是 `system`；国内版把原始 system 提示词移入首条 user 的 `<instructions>`、替换为中性 system，同时把已知第三方 Agent 指纹词（如 `DeepSeek Harness`、`Codex CLI`、`Claude Code`）用零宽空格打断，避免上游按 system prompt 关键词拦截
 - 11128 归类为请求级渠道校验错误：provider 内换新请求 ID 重试一次，仍被拦截则直接返回 400 并停止在该提供商的账号池内继续换号重放同一请求
-- WorkBuddy CN 5.13.x 还会校验桌面端设备身份 `X-Device-Token`（图灵盾令牌，无法离线生成）；如已从官方桌面端抓到该令牌，可通过环境变量 `WORKBUDDY_DEVICE_TOKEN`（或 `APIPROXY_WORKBUDDY_DEVICE_TOKEN`）提供，网关会在 CN 的聊天/续期等请求中携带
+- WorkBuddy CN 5.13.x 还会校验桌面端设备身份 `X-Device-Token`（图灵盾令牌，无法离线生成，官方桌面端约每 5 分钟轮换）。请把实时令牌写入数据目录 `workbuddy-device-token`，或用 `WORKBUDDY_DEVICE_TOKEN_FILE` / `APIPROXY_WORKBUDDY_DEVICE_TOKEN_FILE` 指定文件，网关每次请求会重新读取文件；也可用 `WORKBUDDY_DEVICE_TOKEN` / `APIPROXY_WORKBUDDY_DEVICE_TOKEN` 直接提供（但过期后需重启）。未配置令牌的 CN OAuth 聊天与续期会失败并提示配置，不再用缺失设备身份的请求触发上游会话吊销。CN 请求的 `X-Domain` 使用官方产品域 `workbuddy.cn`（不是 JWT issuer 的 `www.workbuddy.cn`）
 - WorkBuddy 签到按账号区域调用：国内走账号计费域的 `/v2/billing/meter/*`，国际账号走账号自身的 `codebuddy.ai` / `workbuddy.ai` 计费域；国际账号先查询签到活动状态，活动未开启时显示跳过，避免把跨域 401 误报为凭证无效；仅 OAuth 登录账号可签，`ck_` Key 会显示跳过
 - 周期性福利仅覆盖已确认会重置的项目（每日签到、连登兑换、抽奖次数、旅行到达礼物）；成长任务奖励、企业版福利、礼包/补偿、盲盒、补签卡与限时活动不在自动领取范围
 - Qoder 签到依赖官方活动接口；无活动时返回“暂无可签到活动”
