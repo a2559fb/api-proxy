@@ -58,6 +58,9 @@ pub struct CreditSnapshot {
 #[derive(Clone)]
 pub(crate) struct PendingLogin {
     pub(crate) name: Option<String>,
+    /// When set, a successful login updates this exact account in place so
+    /// settings such as `reserve_credits` are preserved during re-login.
+    pub(crate) relogin_account_id: Option<String>,
     pub(crate) started_at: i64,
 }
 
@@ -3007,6 +3010,83 @@ fn view_owned(view: AccountView<'_>) -> OwnedView {
     }
 }
 
+struct LoginApplyOutcome {
+    id: String,
+    created: bool,
+}
+
+/// Apply a successful interactive login to the store.
+///
+/// A targeted re-login (`relogin_account_id`) always updates that exact
+/// account, even if the upstream remote id changed; other account settings
+/// such as `reserve_credits`, custom `name`, `base_url`, created time and
+/// check-in history stay intact. Without a target, dedupe by stable upstream
+/// identity, then by credential. NEVER by display name: fallback names collide
+/// and would overwrite unrelated accounts.
+fn apply_login_account(
+    data: &mut gateway_core::StoreFile,
+    provider_id: &str,
+    display_name: &str,
+    login: &gateway_core::LoginAccount,
+    relogin_account_id: Option<&str>,
+) -> LoginApplyOutcome {
+    let targeted = relogin_account_id.and_then(|target| {
+        data.accounts
+            .iter()
+            .position(|a| a.id == target && a.provider == provider_id)
+    });
+    let existing = targeted
+        .or_else(|| {
+            login
+                .remote_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .and_then(|remote| {
+                    data.accounts.iter().position(|a| {
+                        a.provider == provider_id && a.remote_id.as_deref() == Some(remote)
+                    })
+                })
+        })
+        .or_else(|| {
+            data.accounts.iter().position(|a| {
+                a.provider == provider_id && a.credential == login.credential
+            })
+        });
+    match existing {
+        Some(index) => {
+            let a = &mut data.accounts[index];
+            a.credential = login.credential.clone();
+            a.refresh_token = login.refresh_token.clone();
+            a.refresh_rejected_at = None;
+            a.expires_at = login.expires_at;
+            if let Some(remote_id) = login.remote_id.as_deref().filter(|id| !id.is_empty()) {
+                a.remote_id = Some(remote_id.to_string());
+            }
+            a.region = login.region.clone().or_else(|| a.region.clone());
+            a.base_url = login.base_url.clone().or_else(|| a.base_url.clone());
+            a.enabled = true;
+            a.cooldown_until = None;
+            a.disabled_reason = None;
+            a.last_error = None;
+            LoginApplyOutcome {
+                id: a.id.clone(),
+                created: false,
+            }
+        }
+        None => {
+            let mut a = Account::new(provider_id, display_name, &login.credential);
+            a.refresh_token = login.refresh_token.clone();
+            a.expires_at = login.expires_at;
+            a.remote_id = login.remote_id.clone();
+            a.region = login.region.clone();
+            a.base_url = login.base_url.clone();
+            let id = a.id.clone();
+            data.accounts.push(a);
+            LoginApplyOutcome { id, created: true }
+        }
+    }
+}
+
 async fn admin_login_start(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3034,12 +3114,40 @@ async fn admin_login_start(
             "invalid_request_error",
         );
     }
-    let region = body.get("region").and_then(Value::as_str);
-    let name = body
+    let relogin_account_id = body
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let mut region = body
+        .get("region")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let mut name = body
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    if let Some(target_id) = relogin_account_id.as_deref() {
+        let store = state.store.read().unwrap();
+        let Some(account) = store.account(target_id) else {
+            return json_error(StatusCode::NOT_FOUND, "账号不存在", "not_found");
+        };
+        if account.provider != provider_id {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "账号与提供商不匹配",
+                "invalid_request_error",
+            );
+        }
+        if region.is_none() {
+            region = account.region.clone();
+        }
+        if name.is_none() {
+            name = Some(account.name.clone());
+        }
+    }
     let base = state
         .store
         .read()
@@ -3047,7 +3155,7 @@ async fn admin_login_start(
         .provider_settings(provider_id)
         .base_url;
     match provider
-        .start_login(&state.client, region, base.as_deref())
+        .start_login(&state.client, region.as_deref(), base.as_deref())
         .await
     {
         Ok(start) => {
@@ -3056,6 +3164,7 @@ async fn admin_login_start(
                 flow_id.clone(),
                 PendingLogin {
                     name,
+                    relogin_account_id,
                     started_at: gateway_core::now_ms(),
                 },
             );
@@ -3127,7 +3236,7 @@ async fn admin_login_poll(
                     "upstream_error",
                 );
             }
-            let (account, account_id) = {
+            let (account, account_id, updated) = {
                 let mut store = state.store.write().unwrap();
                 let display_name = pending
                     .name
@@ -3140,62 +3249,20 @@ async fn admin_login_poll(
                             login.name.clone()
                         }
                     });
-                // Dedupe by stable upstream identity, then by credential.
-                // NEVER by display name: fallback names collide and would
-                // overwrite unrelated accounts.
-                let existing = login
-                    .remote_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .and_then(|remote| {
-                        store.data.accounts.iter().position(|a| {
-                            a.provider == provider.id() && a.remote_id.as_deref() == Some(remote)
-                        })
-                    })
-                    .or_else(|| {
-                        store.data.accounts.iter().position(|a| {
-                            a.provider == provider.id() && a.credential == login.credential
-                        })
-                    });
-                let mut new_account = false;
-                let id = match existing {
-                    Some(index) => {
-                        let a = &mut store.data.accounts[index];
-                        a.credential = login.credential.clone();
-                        a.refresh_token = login.refresh_token.clone();
-                        a.refresh_rejected_at = None;
-                        a.expires_at = login.expires_at;
-                        if login.remote_id.is_some() {
-                            a.remote_id = login.remote_id.clone();
-                        }
-                        a.region = login.region.clone().or(a.region.clone());
-                        a.base_url = login.base_url.clone();
-                        a.enabled = true;
-                        a.cooldown_until = None;
-                        a.disabled_reason = None;
-                        a.last_error = None;
-                        a.id.clone()
-                    }
-                    None => {
-                        new_account = true;
-                        let mut a = Account::new(provider.id(), &display_name, &login.credential);
-                        a.refresh_token = login.refresh_token.clone();
-                        a.expires_at = login.expires_at;
-                        a.remote_id = login.remote_id.clone();
-                        a.region = login.region.clone();
-                        a.base_url = login.base_url.clone();
-                        let id = a.id.clone();
-                        store.data.accounts.push(a);
-                        id
-                    }
-                };
-                if new_account {
+                let outcome = apply_login_account(
+                    &mut store.data,
+                    provider.id(),
+                    &display_name,
+                    &login,
+                    pending.relogin_account_id.as_deref(),
+                );
+                if outcome.created {
                     // A new account may have a different plan/model catalog.
                     store.data.model_cache.remove(provider.id());
                 } else {
                     // Re-login may reflect a plan change; refresh this account's
                     // catalog instead of trusting its old cached list.
-                    store.data.account_model_cache.remove(&id);
+                    store.data.account_model_cache.remove(&outcome.id);
                 }
                 if let Err(err) = store.save() {
                     return json_error(
@@ -3205,10 +3272,10 @@ async fn admin_login_poll(
                     );
                 }
                 let account = store
-                    .account(&id)
+                    .account(&outcome.id)
                     .map(|a| account_json(&state, a))
                     .unwrap_or(Value::Null);
-                (account, id)
+                (account, outcome.id, !outcome.created)
             };
             // Await the refresh so the login response already reflects the
             // new account's models (a background refresh races the UI reload).
@@ -3218,6 +3285,7 @@ async fn admin_login_poll(
                 "status": "success",
                 "account_id": account_id,
                 "account": account,
+                "updated": updated,
             }))
             .into_response()
         }
@@ -3933,6 +4001,108 @@ mod routing_tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].id, high_id);
         assert_eq!(reserve_blocked_names(&state, "fake").await, vec!["low"]);
+    }
+
+    #[test]
+    fn targeted_relogin_updates_in_place_and_preserves_configuration() {
+        let mut data = gateway_core::StoreFile::default();
+        let mut account = Account::new("fake", "自定义名称", "old-access");
+        account.reserve_credits = Some(12.5);
+        account.base_url = Some("https://custom.example".into());
+        account.region = Some("cn".into());
+        account.remote_id = Some("old-remote".into());
+        account.refresh_token = Some("old-refresh".into());
+        account.refresh_rejected_at = Some(123);
+        account.enabled = false;
+        account.cooldown_until = Some(456);
+        account.disabled_reason = Some("auth".into());
+        account.last_error = Some("refresh rejected".into());
+        account.last_checkin = Some(CheckinRecord {
+            date: "2026-01-01".into(),
+            status: "success".into(),
+            message: "已签到".into(),
+            reward: Some(1.0),
+            at: 789,
+        });
+        let original_created_at = account.created_at;
+        let id = account.id.clone();
+        data.accounts.push(account);
+
+        let login = gateway_core::LoginAccount {
+            name: "上游新昵称".into(),
+            remote_id: Some("new-remote".into()),
+            credential: "new-access".into(),
+            refresh_token: Some("new-refresh".into()),
+            expires_at: Some(9999),
+            region: Some("cn".into()),
+            base_url: None,
+        };
+        let outcome = apply_login_account(&mut data, "fake", "上游新昵称", &login, Some(&id));
+
+        assert_eq!(outcome.id, id);
+        assert!(!outcome.created);
+        assert_eq!(data.accounts.len(), 1);
+        let updated = &data.accounts[0];
+        assert_eq!(updated.id, id);
+        assert_eq!(updated.name, "自定义名称");
+        assert_eq!(updated.reserve_credits, Some(12.5));
+        assert_eq!(updated.base_url.as_deref(), Some("https://custom.example"));
+        assert_eq!(updated.region.as_deref(), Some("cn"));
+        assert_eq!(updated.created_at, original_created_at);
+        assert_eq!(updated.last_checkin.as_ref().unwrap().message, "已签到");
+        assert_eq!(updated.credential, "new-access");
+        assert_eq!(updated.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(updated.expires_at, Some(9999));
+        assert_eq!(updated.remote_id.as_deref(), Some("new-remote"));
+        assert!(updated.refresh_rejected_at.is_none());
+        assert!(updated.enabled);
+        assert!(updated.cooldown_until.is_none());
+        assert!(updated.disabled_reason.is_none());
+        assert!(updated.last_error.is_none());
+    }
+
+    #[test]
+    fn login_without_target_dedupes_and_preserves_reserve() {
+        let mut data = gateway_core::StoreFile::default();
+        let mut account = Account::new("fake", "keep-name", "old-access");
+        account.remote_id = Some("uid-1".into());
+        account.reserve_credits = Some(5.0);
+        let id = account.id.clone();
+        data.accounts.push(account);
+
+        let login = gateway_core::LoginAccount {
+            name: "ignored".into(),
+            remote_id: Some("uid-1".into()),
+            credential: "new-access".into(),
+            refresh_token: Some("new-refresh".into()),
+            expires_at: None,
+            region: Some("global".into()),
+            base_url: None,
+        };
+        let outcome = apply_login_account(&mut data, "fake", "ignored", &login, None);
+        assert_eq!(outcome.id, id);
+        assert!(!outcome.created);
+        assert_eq!(data.accounts.len(), 1);
+        assert_eq!(data.accounts[0].reserve_credits, Some(5.0));
+        assert_eq!(data.accounts[0].name, "keep-name");
+
+        // Missing/deleted target falls back to normal dedupe/create.
+        let login2 = gateway_core::LoginAccount {
+            name: "上游昵称".into(),
+            remote_id: Some("uid-2".into()),
+            credential: "another-access".into(),
+            refresh_token: None,
+            expires_at: None,
+            region: Some("cn".into()),
+            base_url: Some("https://new.example".into()),
+        };
+        let outcome = apply_login_account(&mut data, "fake", "上游昵称", &login2, Some("gone"));
+        assert!(outcome.created);
+        assert_eq!(data.accounts.len(), 2);
+        assert_eq!(
+            data.accounts[1].base_url.as_deref(),
+            Some("https://new.example")
+        );
     }
 
     #[tokio::test]

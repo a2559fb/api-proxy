@@ -152,7 +152,7 @@
   </nav>
 
   <section id="tab-accounts">
-    <div class="card">
+    <div class="card" id="login-card">
       <h2>授权登录</h2>
       <div class="row">
         <div class="field provider">
@@ -172,6 +172,7 @@
         </div>
         <button class="btn" id="login-start" type="button">获取授权链接</button>
       </div>
+      <div id="login-target" class="hint" hidden style="margin-top:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg)"></div>
       <div id="login-box" class="hint" hidden style="margin-top:12px">
         <p style="margin:6px 0"><a id="login-url" target="_blank" rel="noopener" class="mono" style="word-break:break-all">授权链接</a></p>
         <div id="login-status"></div>
@@ -370,12 +371,13 @@ function renderAccounts() {
         <td>${esc(a.provider_name)}</td>
         <td>${esc(a.name)} ${a.region ? `<span class="badge">${esc(regionText(a.region))}</span>` : ""}<div class="muted mono">${esc(a.credential_hint)}${a.model_count != null ? ` · ${esc(a.model_count)} 模型` : ""}</div></td>
         <td><span class="badge ${esc(a.status)}">${esc(statusText(a.status))}</span>
-          ${a.needs_relogin ? `<span class="badge disabled" title="refresh token 已失效或续期结果未知，请在「授权登录」中重新登录">需重新登录</span>` : ""}
+          ${a.needs_relogin ? `<span class="badge disabled" title="refresh token 已失效或续期结果未知，请点击「重新登录」完成授权，现有配置会保留">需重新登录</span>` : ""}
           ${a.last_error ? `<div class="muted" style="font-size:11px;max-width:240px">${esc(a.last_error)}</div>` : ""}</td>
         <td class="hide-sm">${a.last_checkin ? esc(a.last_checkin.message) : '<span class="muted">-</span>'}</td>
         <td class="mono">${a.reserve_credits > 0 ? esc(fmtNum(a.reserve_credits)) : '<span class="muted">-</span>'}</td>
         <td>
           <div class="actions">
+            ${a.needs_relogin && canRelogin(a) ? `<button class="btn small" data-act="relogin" data-id="${esc(a.id)}" title="重新授权该账号，保留积分等现有配置会保留">重新登录</button>` : ""}
             <button class="btn secondary small" data-act="test" data-id="${esc(a.id)}">测试</button>
             <button class="btn secondary small" data-act="checkin" data-id="${esc(a.id)}">签到</button>
             <button class="btn secondary small" data-act="reserve" data-id="${esc(a.id)}">保留积分</button>
@@ -400,6 +402,10 @@ function renderLoginProviders() {
     .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
     .join("");
   if (current && [...select.options].some((o) => o.value === current)) select.value = current;
+}
+
+function canRelogin(account) {
+  return state.providers.some((p) => p.id === account.provider && p.enabled && p.supports_login);
 }
 
 function statusText(status) {
@@ -640,6 +646,15 @@ function bindAccountActions() {
     const act = btn.dataset.act;
     btn.disabled = true;
     try {
+      if (act === "relogin") {
+        const account = state.accounts.find((a) => a.id === id);
+        if (!account) throw new Error("账号不存在");
+        if (!canRelogin(account)) throw new Error("该账号的提供商当前不支持浏览器登录或已停用");
+        setLoginTarget(account);
+        $("#login-card").scrollIntoView({ behavior: "smooth", block: "start" });
+        await startLogin();
+        return;
+      }
       if (act === "test") {
         const r = await api(`/api/admin/accounts/${id}/test`, "POST", {});
         toast(r.message || "凭证有效");
@@ -701,10 +716,40 @@ function bindProviderActions() {
 
 let loginTimer = 0;
 let loginFlow = "";
+let reloginAccountId = "";
+let reloginPrefilledName = "";
 
 function stopLoginPolling() {
   clearInterval(loginTimer);
   loginTimer = 0;
+}
+
+function setLoginTarget(account) {
+  reloginAccountId = account ? account.id : "";
+  const hint = $("#login-target");
+  if (!account) {
+    hint.hidden = true;
+    hint.textContent = "";
+    if (reloginPrefilledName && $("#login-name").value === reloginPrefilledName) {
+      $("#login-name").value = "";
+    }
+    reloginPrefilledName = "";
+    return;
+  }
+  hint.hidden = false;
+  hint.innerHTML = `正在为账号 <strong>${esc(account.name)}</strong> <span class="mono">${esc(account.id)}</span> 重新登录；完成后将保留保留积分等现有配置。`;
+  const providerSelect = $("#login-provider");
+  if ([...providerSelect.options].some((o) => o.value === account.provider)) {
+    providerSelect.value = account.provider;
+  }
+  const region = String(account.region || "").toLowerCase();
+  const regionSelect = $("#login-region");
+  const normalized = region === "cn" ? "cn" : (["global", "intl", "international", "saas"].includes(region) ? "global" : "");
+  if (normalized && [...regionSelect.options].some((o) => o.value === normalized)) {
+    regionSelect.value = normalized;
+  }
+  reloginPrefilledName = account.name || "";
+  $("#login-name").value = reloginPrefilledName;
 }
 
 function showLoginBox(url, message) {
@@ -727,8 +772,13 @@ async function pollLogin() {
     stopLoginPolling();
     loginFlow = "";
     if (status === "success") {
-      $("#login-status").textContent = "登录成功，账号已添加";
+      const wasRelogin = !!reloginAccountId;
+      const message = r.updated
+        ? (wasRelogin ? "登录成功，账号已更新（原有配置已保留）" : "登录成功，账号已更新")
+        : "登录成功，账号已添加";
+      $("#login-status").textContent = message;
       toast(`登录成功：${r.account?.name || ""}`);
+      setLoginTarget(null);
       await loadAll();
       $("#login-box").hidden = true;
     } else {
@@ -758,6 +808,7 @@ async function startLogin() {
       provider,
       region: $("#login-region").value || null,
       name: $("#login-name").value.trim() || null,
+      account_id: reloginAccountId || null,
     });
     loginFlow = r.flow_id;
     showLoginBox(r.url, r.message || "等待浏览器完成授权…");
@@ -774,6 +825,7 @@ async function cancelLogin() {
   stopLoginPolling();
   const flow = loginFlow;
   loginFlow = "";
+  setLoginTarget(null);
   $("#login-box").hidden = true;
   if (flow) {
     try { await api(`/api/admin/login/${encodeURIComponent(flow)}/cancel`, "POST", {}); } catch (_) {}
@@ -873,7 +925,10 @@ $("#settings-form").addEventListener("submit", async (e) => {
 bindTabs();
 bindAccountActions();
 bindProviderActions();
-$("#login-start").addEventListener("click", startLogin);
+$("#login-start").addEventListener("click", () => {
+  setLoginTarget(null);
+  startLogin();
+});
 $("#login-cancel").addEventListener("click", cancelLogin);
 if (state.key) enter(); else showLogin();
 </script>
