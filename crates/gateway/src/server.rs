@@ -34,6 +34,10 @@ pub struct ModelLimit {
 pub struct SessionPin {
     pub provider: String,
     pub upstream_model: String,
+    /// Last account that successfully served this session's provider/model.
+    /// Keeping it pinned across turns avoids alternating accounts (and regions)
+    /// inside one conversation.
+    pub account_id: Option<String>,
     pub at: i64,
 }
 
@@ -532,11 +536,27 @@ fn below_reserve(account: &Account, snapshot: Option<&CreditSnapshot>) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 async fn ordered_candidates_for(
     state: &AppState,
     provider: &str,
     upstream_model: &str,
     scope: &[String],
+) -> Vec<Account> {
+    ordered_candidates_for_session(state, provider, upstream_model, scope, None).await
+}
+
+/// Order eligible accounts for a provider/model. When `preferred_account`
+/// (the session-pinned account) is still eligible, it is placed first so a
+/// conversation keeps the same account across turns instead of round-robin
+/// alternating. If it is unavailable or fails, the normal round-robin order
+/// provides failover.
+async fn ordered_candidates_for_session(
+    state: &AppState,
+    provider: &str,
+    upstream_model: &str,
+    scope: &[String],
+    preferred_account: Option<&str>,
 ) -> Vec<Account> {
     let snapshot = state.credits.lock().await.clone();
     let mut accounts = candidate_accounts(state, provider);
@@ -551,6 +571,15 @@ async fn ordered_candidates_for(
         accounts.retain(|account| {
             !limits.contains_key(&account_limit_key(provider, &account.id, upstream_model))
         });
+    }
+    if let Some(preferred) = preferred_account {
+        if let Some(index) = accounts.iter().position(|account| account.id == preferred) {
+            let mut ordered = Vec::with_capacity(accounts.len());
+            ordered.push(accounts[index].clone());
+            ordered.extend(accounts[..index].iter().cloned());
+            ordered.extend(accounts[index + 1..].iter().cloned());
+            return ordered;
+        }
     }
     if accounts.len() <= 1 {
         return accounts;
@@ -1298,15 +1327,36 @@ async fn reserve_blocked_names(state: &AppState, provider: &str) -> Vec<String> 
         .collect()
 }
 
-async fn pin_session(state: &AppState, session: &str, provider: &str, upstream_model: &str) {
+async fn pin_session(
+    state: &AppState,
+    session: &str,
+    provider: &str,
+    upstream_model: &str,
+    account_id: &str,
+) {
     state.session_pins.lock().await.insert(
         session.to_string(),
         SessionPin {
             provider: provider.to_string(),
             upstream_model: upstream_model.to_string(),
+            account_id: Some(account_id.to_string()),
             at: gateway_core::now_ms(),
         },
     );
+}
+
+async fn pinned_account_for(
+    state: &AppState,
+    session: &str,
+    provider: &str,
+    upstream_model: &str,
+) -> Option<String> {
+    let now = gateway_core::now_ms();
+    let mut pins = state.session_pins.lock().await;
+    pins.retain(|_, pin| now - pin.at <= SESSION_TTL_MS);
+    pins.get(session)
+        .filter(|pin| pin.provider == provider && pin.upstream_model == upstream_model)
+        .and_then(|pin| pin.account_id.clone())
 }
 
 fn base_log(model: &str, stream: bool) -> RequestLog {
@@ -1545,9 +1595,16 @@ async fn run_chat_inner(
             unavailable.push(format!("{variant_provider}: 已停用"));
             continue;
         }
-        let accounts =
-            ordered_candidates_for(&state, variant_provider, upstream_model, &variant.accounts)
-                .await;
+        let preferred_account =
+            pinned_account_for(&state, &session, variant_provider, upstream_model).await;
+        let accounts = ordered_candidates_for_session(
+            &state,
+            variant_provider,
+            upstream_model,
+            &variant.accounts,
+            preferred_account.as_deref(),
+        )
+        .await;
         if accounts.is_empty() {
             let blocked = reserve_blocked_names(&state, variant_provider).await;
             if blocked.is_empty() {
@@ -1599,6 +1656,7 @@ async fn run_chat_inner(
         &session,
         &stream_result.provider_id,
         &stream_result.upstream_model,
+        &stream_result.account_id,
     )
     .await;
 
@@ -3877,6 +3935,58 @@ mod routing_tests {
         assert_eq!(reserve_blocked_names(&state, "fake").await, vec!["low"]);
     }
 
+    #[tokio::test]
+    async fn session_pinned_account_is_preferred_and_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "apip-session-pin-test-{}-{}",
+            std::process::id(),
+            gateway_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = routing_state(&dir);
+        let first = Account::new("fake", "first", "x");
+        let first_id = first.id.clone();
+        let second = Account::new("fake", "second", "y");
+        let second_id = second.id.clone();
+        {
+            let mut store = state.store.write().unwrap();
+            store.data.accounts = vec![first, second];
+        }
+
+        // Without a pin, the pool still round-robins between accounts.
+        let a = ordered_candidates(&state, "fake").await;
+        let b = ordered_candidates(&state, "fake").await;
+        assert_ne!(a[0].id, b[0].id);
+
+        // A pinned account stays first on every turn of the session.
+        for _ in 0..4 {
+            let ordered = ordered_candidates_for_session(
+                &state,
+                "fake",
+                "glm-5.3",
+                &[],
+                Some(&second_id),
+            )
+            .await;
+            assert_eq!(ordered[0].id, second_id);
+            assert_eq!(ordered.len(), 2);
+        }
+
+        // If the pinned account is no longer eligible (model scope excludes
+        // it), routing falls back to the remaining eligible account.
+        let ordered = ordered_candidates_for_session(
+            &state,
+            "fake",
+            "glm-5.3",
+            std::slice::from_ref(&first_id),
+            Some(&second_id),
+        )
+        .await;
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].id, first_id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn credit_score_ignores_other_units() {
         let snapshot = Some(CreditSnapshot {
@@ -3951,6 +4061,7 @@ mod routing_tests {
             SessionPin {
                 provider: "workbuddy".into(),
                 upstream_model: "glm-5.3".into(),
+                account_id: None,
                 at: gateway_core::now_ms(),
             },
         );
