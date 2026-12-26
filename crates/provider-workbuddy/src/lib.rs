@@ -91,7 +91,10 @@ impl WorkBuddyProvider {
         if global {
             "https://www.codebuddy.ai".into()
         } else {
-            "https://copilot.tencent.com".into()
+            // Current WorkBuddy CN desktop/web entrypoint. The legacy
+            // copilot.tencent.com host issues tokens that idsvc refuses to
+            // refresh (12153 refresh token revoked).
+            "https://www.workbuddy.cn".into()
         }
     }
 
@@ -107,7 +110,7 @@ impl WorkBuddyProvider {
                 if global {
                     "https://www.codebuddy.ai".into()
                 } else {
-                    "https://copilot.tencent.com".into()
+                    "https://www.workbuddy.cn".into()
                 }
             });
         let tag = if base.contains("codebuddy.ai") {
@@ -123,10 +126,11 @@ impl WorkBuddyProvider {
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
+        let global = base.contains("codebuddy.ai") || base.contains("workbuddy.ai");
         let mut headers = vec![
             ("Host", host.clone()),
             ("X-Domain", host),
-            ("User-Agent", CLI_UA.to_string()),
+            ("User-Agent", if global { CLI_UA } else { CN_UA }.to_string()),
             ("X-Product", "SaaS".to_string()),
             ("X-No-Authorization", "true".to_string()),
             ("X-No-User-Id", "true".to_string()),
@@ -334,10 +338,9 @@ impl WorkBuddyProvider {
         Self::apply_auth_with_identity(req, token, account, base, headers)
     }
 
-    /// Domain + refresh-source header for a refresh request. The CN
-    /// WorkBuddy client signs tokens for `www.workbuddy.cn` while the CN
-    /// CodeBuddy CLI uses `copilot.tencent.com`; the domain must match the
-    /// target host, otherwise the gateway answers `401 Authorization Required`.
+    /// Domain + refresh-source header for a refresh request. CN tokens are
+    /// bound to the WorkBuddy product domain; the domain must match the target
+    /// host, otherwise the gateway answers `401 Authorization Required`.
     fn refresh_domain(account: &AccountView<'_>, base: &str, intl: bool) -> String {
         if intl {
             return reqwest::Url::parse(base)
@@ -394,8 +397,8 @@ impl WorkBuddyProvider {
         base.contains("codebuddy.ai") || base.contains("workbuddy.ai")
     }
 
-    /// CN billing lives on `www.workbuddy.cn` in current clients, while the
-    /// chat/models base is still `copilot.tencent.com`; try both. A user base
+    /// CN billing, chat and models all live on `www.workbuddy.cn` in current
+    /// clients; keep copilot.tencent.com as a legacy fallback. A user base
     /// override or an intl account has exactly one billing host.
     fn billing_bases(account: &AccountView<'_>) -> Vec<String> {
         let base = Self::base(account);
@@ -923,16 +926,21 @@ fn refresh_bases(account: &AccountView<'_>) -> Vec<String> {
     };
     if let Some(host) = jwt_issuer_host(account.credential) {
         match host.as_str() {
+            // CN WorkBuddy tokens refresh on the current product entrypoint
+            // (www.workbuddy.cn). Older codebuddy.cn / copilot.tencent.com
+            // hosts are only fallbacks: idsvc revokes the session with 12153
+            // when a refresh token is presented there.
             "www.workbuddy.cn" => push("https://www.workbuddy.cn"),
-            // The OAuth session (and its one-shot refresh token) belongs to
-            // the issuer realm. Presenting a www.codebuddy.cn token to
-            // copilot.tencent.com first makes idsvc reject/revoke the session
-            // with 12153 invalid_grant; always refresh on the issuer host and
-            // keep copilot only as a route fallback.
-            "www.codebuddy.cn" => push("https://www.codebuddy.cn"),
+            "www.codebuddy.cn" => {
+                push("https://www.workbuddy.cn");
+                push("https://www.codebuddy.cn");
+            }
+            "copilot.tencent.com" => {
+                push("https://www.workbuddy.cn");
+                push("https://copilot.tencent.com");
+            }
             "www.workbuddy.ai" => push("https://www.workbuddy.ai"),
             "www.codebuddy.ai" => push("https://www.codebuddy.ai"),
-            "copilot.tencent.com" => push("https://copilot.tencent.com"),
             _ => {}
         }
     }
@@ -941,8 +949,8 @@ fn refresh_bases(account: &AccountView<'_>) -> Vec<String> {
         push("https://www.codebuddy.ai");
         push("https://www.workbuddy.ai");
     } else {
-        push("https://copilot.tencent.com");
         push("https://www.workbuddy.cn");
+        push("https://copilot.tencent.com");
     }
     out
 }
@@ -1117,7 +1125,7 @@ impl Provider for WorkBuddyProvider {
     }
 
     fn default_base_url(&self) -> &'static str {
-        "https://copilot.tencent.com"
+        "https://www.workbuddy.cn"
     }
 
     fn credential_identity(&self, credential: &str) -> Option<String> {
@@ -1136,7 +1144,8 @@ impl Provider for WorkBuddyProvider {
     ) -> Result<LoginStart, ProviderError> {
         let (base, tag) = Self::login_base(region, base);
         let nonce = rand_hex(8);
-        let url = format!("{base}/v2/plugin/auth/state?platform=CLI&nonce={nonce}");
+        let platform = if tag == "global" { "CLI" } else { "workbuddy" };
+        let url = format!("{base}/v2/plugin/auth/state?platform={platform}&nonce={nonce}");
         let mut req = client
             .post(url)
             .timeout(std::time::Duration::from_secs(20))
@@ -3821,8 +3830,9 @@ mod tests {
         let bases = refresh_bases(&account);
         assert_eq!(bases[0], "https://www.workbuddy.cn");
 
-        // A www.codebuddy.cn token must refresh on its issuer host first, not
-        // on copilot.tencent.com (which revokes the session with 12153).
+        // Legacy www.codebuddy.cn / copilot.tencent.com tokens still refresh
+        // on the current CN product host first (idsvc revokes them with 12153
+        // when sent to the legacy hosts).
         let codebuddy_token = make("https://www.codebuddy.cn/auth/realms/copilot");
         let codebuddy_account = AccountView {
             credential: &codebuddy_token,
@@ -3830,16 +3840,23 @@ mod tests {
             ..account.clone()
         };
         let bases = refresh_bases(&codebuddy_account);
-        assert_eq!(bases[0], "https://www.codebuddy.cn");
+        assert_eq!(bases[0], "https://www.workbuddy.cn");
+        assert!(bases.contains(&"https://www.codebuddy.cn".to_string()));
         assert_eq!(
             WorkBuddyProvider::refresh_domain(
                 &codebuddy_account,
-                "https://www.codebuddy.cn",
+                "https://www.workbuddy.cn",
                 false
             ),
-            "www.codebuddy.cn"
+            "www.workbuddy.cn"
         );
-        assert!(bases.contains(&"https://copilot.tencent.com".to_string()));
+        let copilot_token = make("https://copilot.tencent.com/auth/realms/copilot");
+        let copilot_account = AccountView {
+            credential: &copilot_token,
+            region: Some("cn"),
+            ..account.clone()
+        };
+        assert_eq!(refresh_bases(&copilot_account)[0], "https://www.workbuddy.cn");
 
         let intl_token = make("https://www.workbuddy.ai/auth/realms/copilot");
         let account = AccountView {
